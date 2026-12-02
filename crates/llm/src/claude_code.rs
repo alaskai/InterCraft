@@ -238,6 +238,19 @@ impl ChatSession for ClaudeCodeChat {
         }
     }
 
+    fn retry(
+        &mut self,
+        text: &str,
+        images: &[String],
+        tools: &mut dyn ToolExecutor,
+        on_event: &mut dyn FnMut(ChatEvent),
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        // Claude Code may hold part of the failed turn already.
+        let again = format!("Your reply to my last message didn't finish. Don't repeat any change that was already made. The message was:\n\n{text}");
+        self.send_with_images(&again, images, tools, on_event, cancel)
+    }
+
     fn reset(&mut self) {
         self.stop();
         self.session_id = None;

@@ -262,11 +262,7 @@ impl ChatSession for OpenAiChat {
         on_event: &mut dyn FnMut(ChatEvent),
         cancel: &AtomicBool,
     ) -> Result<()> {
-        let url = completions_url(&self.settings.base_url)?;
-        if self.settings.model.trim().is_empty() {
-            bail!("choose a model in Settings");
-        }
-        let definitions = tools.definitions();
+        let url = self.ready_url()?;
         if images.is_empty() {
             self.messages.push(json!({ "role": "user", "content": text }));
         } else if self.settings.vision {
@@ -283,11 +279,67 @@ impl ChatSession for OpenAiChat {
 {note}") }));
         }
 
+        self.reply(&url, tools, on_event, cancel)
+    }
+
+    fn retry(
+        &mut self,
+        text: &str,
+        images: &[String],
+        tools: &mut dyn ToolExecutor,
+        on_event: &mut dyn FnMut(ChatEvent),
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        // Still waiting for an answer: the history ends with this message, with tool
+        // results, or with the pictures that followed them.
+        let waiting = self.messages.last().is_some_and(|last| {
+            let said = |t: &str| t.contains(text) || t.starts_with("Pictures from view_model");
+            let blocks = last["content"].as_array().into_iter().flatten();
+            last["role"] == "tool"
+                || (last["role"] == "user"
+                    && (last["content"].as_str().is_some_and(said) || blocks.into_iter().any(|b| b["text"].as_str().is_some_and(said))))
+        });
+        if waiting {
+            let url = self.ready_url()?;
+            self.reply(&url, tools, on_event, cancel)
+        } else {
+            self.send_with_images(text, images, tools, on_event, cancel)
+        }
+    }
+
+    fn reset(&mut self) {
+        self.messages.clear();
+    }
+
+    fn state(&self) -> Value {
+        json!({ "messages": crate::saved_messages(&self.messages) })
+    }
+
+    fn restore(&mut self, state: &Value) {
+        if let Some(messages) = crate::restored_messages(state) {
+            self.messages = messages;
+        }
+    }
+}
+
+impl OpenAiChat {
+    /// Where to send requests, once the settings are complete enough to try.
+    fn ready_url(&self) -> Result<String> {
+        let url = completions_url(&self.settings.base_url)?;
+        if self.settings.model.trim().is_empty() {
+            bail!("choose a model in Settings");
+        }
+        Ok(url)
+    }
+
+    /// Send the history, and keep going while the model calls tools.
+    fn reply(&mut self, url: &str, tools: &mut dyn ToolExecutor, on_event: &mut dyn FnMut(ChatEvent), cancel: &AtomicBool) -> Result<()> {
+        let definitions = tools.definitions();
         for round in 0..MAX_ROUNDS {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled.into());
             }
-            let turn = self.stream_turn(&url, &self.request_body(&definitions), on_event, cancel)?;
+            let turn = self.stream_turn(url, &self.request_body(&definitions), on_event, cancel)?;
 
             let mut calls = turn.calls;
             calls.retain(|c| !c.name.is_empty());
@@ -333,22 +385,6 @@ impl ChatSession for OpenAiChat {
         bail!("stopped after {MAX_ROUNDS} rounds of tool calls without a final answer")
     }
 
-    fn reset(&mut self) {
-        self.messages.clear();
-    }
-
-    fn state(&self) -> Value {
-        json!({ "messages": crate::saved_messages(&self.messages) })
-    }
-
-    fn restore(&mut self, state: &Value) {
-        if let Some(messages) = crate::restored_messages(state) {
-            self.messages = messages;
-        }
-    }
-}
-
-impl OpenAiChat {
     /// Run one tool call and return the text the model sees for it.
     fn run_tool(
         &self,

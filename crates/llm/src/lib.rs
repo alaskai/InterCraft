@@ -90,6 +90,20 @@ pub trait ChatSession: Send {
         cancel: &AtomicBool,
     ) -> Result<()>;
 
+    /// Ask again after the reply to `text` failed. A route that keeps the conversation
+    /// carries on from where it stopped, so the message isn't added twice and tools
+    /// that already ran aren't asked for again.
+    fn retry(
+        &mut self,
+        text: &str,
+        images: &[String],
+        tools: &mut dyn ToolExecutor,
+        on_event: &mut dyn FnMut(ChatEvent),
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        self.send_with_images(text, images, tools, on_event, cancel)
+    }
+
     /// Forget the conversation so far.
     fn reset(&mut self);
 

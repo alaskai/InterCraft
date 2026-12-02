@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 const KEYRING_SERVICE: &str = "InterCraft";
@@ -234,9 +235,78 @@ pub fn clear_server_key(base_url: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Text colours that stay readable (WCAG AA, 4.5:1) in both themes. egui's own hint
+/// text is far below that, its red and orange fall short on a light background, and
+/// a selected part's detail line sits on the selection colour.
+pub fn readable_text(ctx: &egui::Context) {
+    use egui::{Color32, Theme};
+    ctx.style_mut_of(Theme::Dark, |style| {
+        let v = &mut style.visuals;
+        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(190);
+        v.weak_text_color = Some(Color32::from_gray(152));
+        v.error_fg_color = Color32::from_rgb(255, 105, 105);
+    });
+    ctx.style_mut_of(Theme::Light, |style| {
+        let v = &mut style.visuals;
+        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(50);
+        v.weak_text_color = Some(Color32::from_gray(98));
+        v.error_fg_color = Color32::from_rgb(180, 0, 0);
+        v.warn_fg_color = Color32::from_rgb(150, 66, 0);
+    });
+}
+
+/// The green for "built", "no clashes" and the like.
+pub fn good_color(visuals: &egui::Visuals) -> egui::Color32 {
+    if visuals.dark_mode {
+        egui::Color32::from_rgb(80, 185, 100)
+    } else {
+        egui::Color32::from_rgb(22, 105, 48)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_stays_readable_in_both_themes() {
+        use egui::{Color32, Theme};
+        let light = |c: Color32| {
+            let part = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(c.r()) + 0.7152 * part(c.g()) + 0.0722 * part(c.b())
+        };
+        let ratio = |a: Color32, b: Color32| {
+            let (a, b) = (light(a), light(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        let ctx = egui::Context::default();
+        readable_text(&ctx);
+        for theme in [Theme::Dark, Theme::Light] {
+            let v = ctx.style_of(theme).visuals.clone();
+            let panel = v.panel_fill;
+            // The selected row in the parts list: the selection colour, thinned over the panel.
+            let over = v.selection.bg_fill.gamma_multiply(0.35);
+            let mix = |top: u8, under: u8| (f32::from(top) + f32::from(under) * (1.0 - f32::from(over.a()) / 255.0)).round() as u8;
+            let selected = Color32::from_rgb(mix(over.r(), panel.r()), mix(over.g(), panel.g()), mix(over.b(), panel.b()));
+            let texts = [
+                ("text", v.text_color()),
+                ("hint", v.weak_text_color()),
+                ("error", v.error_fg_color),
+                ("warning", v.warn_fg_color),
+                ("good", good_color(&v)),
+            ];
+            for (what, colour) in texts {
+                for (on, background) in [("panel", panel), ("selected row", selected), ("text box", v.text_edit_bg_color())] {
+                    let r = ratio(colour, background);
+                    assert!(r >= 4.5, "{theme:?}: {what} on the {on} is only {r:.2}:1");
+                }
+            }
+            assert!(ratio(v.weak_text_color(), panel) < ratio(v.text_color(), panel), "{theme:?}: hints stay quieter");
+        }
+    }
 
     #[test]
     fn each_server_has_its_own_key_entry() {

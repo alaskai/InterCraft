@@ -155,6 +155,8 @@ struct PinEdit {
     error: Option<String>,
     /// Where on screen to show the editor.
     screen: egui::Pos2,
+    /// Focus the note on the next frame: the editor has just opened.
+    focus: bool,
 }
 
 impl PinEdit {
@@ -266,6 +268,38 @@ struct State {
 }
 
 impl App {
+    /// Escape closes the dialog on top, and nothing underneath reacts to it as well.
+    fn close_on_escape(&mut self, ctx: &egui::Context) {
+        let importing = self.state.import.as_ref().is_some_and(|i| !matches!(i.stage, import::Stage::Splitting(..)));
+        let dialog = self.state.rename.is_some()
+            || importing
+            || self.make_project.is_some()
+            || self.new_project.is_some()
+            || self.state.pin_edit.is_some()
+            || self.settings_open;
+        // An open list or menu takes Escape first.
+        if !dialog || egui::Popup::is_any_open(ctx) || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            return;
+        }
+        if self.state.rename.is_some() {
+            self.state.rename = None;
+        } else if importing {
+            self.state.import = None;
+        } else if self.make_project.is_some() {
+            self.make_project = None;
+        } else if self.new_project.is_some() {
+            self.new_project = None;
+        } else if let Some(edit) = &mut self.state.pin_edit {
+            if edit.unsaved() {
+                edit.error = Some("Not saved yet. Save it, or press Cancel to throw it away.".to_owned());
+            } else {
+                self.state.pin_edit = None;
+            }
+        } else {
+            self.settings_open = false;
+        }
+    }
+
     fn new(cc: &eframe::CreationContext<'_>, project_dir: PathBuf) -> anyhow::Result<Self> {
         let render_state = cc
             .wgpu_render_state
@@ -282,6 +316,7 @@ impl App {
         let simple = saved.layout == settings::Layout::Simple;
         let dock = menus::default_dock(simple);
         cc.egui_ctx.set_theme(saved.theme_preference());
+        settings::readable_text(&cc.egui_ctx);
 
         let mut state = State {
             project_dir: project_dir.clone(),
@@ -427,11 +462,13 @@ impl eframe::App for App {
                 }
             });
         });
+        self.close_on_escape(&ctx);
         self.settings_window(&ctx);
         self.first_run_window(&ctx);
         self.new_project_window(&ctx);
         self.make_project_window(&ctx);
         self.state.import_window(&ctx);
+        self.state.rename_window(&ctx);
         DockArea::new(&mut self.dock)
             .show_close_buttons(false)
             .show_leaf_close_all_buttons(false)
@@ -785,7 +822,11 @@ impl State {
 
     /// The small window for typing a new name for a part or a step.
     fn rename_window(&mut self, ctx: &egui::Context) {
-        let Some((target, mut name, mut error)) = self.rename.take() else { return };
+        let focused = egui::Id::new("rename window focused");
+        let Some((target, mut name, mut error)) = self.rename.take() else {
+            ctx.data_mut(|d| d.remove::<bool>(focused));
+            return;
+        };
         let (title, hint, current) = match &target {
             RenameTarget::Part(part) => ("Rename part", "Letters, digits, _ and -", part.clone()),
             RenameTarget::Group(group) => ("Rename or move group", "Name, or a path like Printer/Extruder", group.clone()),
@@ -806,7 +847,7 @@ impl State {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text(hint).desired_width(280.0));
-                if !field.has_focus() && !field.lost_focus() {
+                if menus::first_time(ui.ctx(), focused) {
                     field.request_focus();
                 }
                 // The groups there are, to pick one without typing.
@@ -1896,7 +1937,7 @@ impl State {
                         } else if item(ui, "Add a pin here") {
                             if let Some(at) = self.part_local(&part, hit.pos) {
                                 let (note, original) = (String::new(), String::new());
-                                self.pin_edit = Some(PinEdit { index: None, part: part.clone(), at, note, original, error: None, screen: pos });
+                                self.pin_edit = Some(PinEdit { index: None, part: part.clone(), at, note, original, error: None, screen: pos, focus: true });
                             }
                         }
                         if item(ui, "Measure from here") {
@@ -1992,6 +2033,9 @@ impl State {
                         .char_limit(intercraft_core::pins::MAX_NOTE_CHARS),
                 );
                 field.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Pin note"));
+                if std::mem::take(&mut edit.focus) {
+                    field.request_focus();
+                }
                 if let Some(error) = &edit.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
@@ -2117,7 +2161,7 @@ impl State {
             }
             _ => {
                 let (note, original) = (pin.note.clone(), pin.note.clone());
-                self.pin_edit = Some(PinEdit { index: Some(i), part: pin.part.clone(), at: pin.at, note, original, error: None, screen });
+                self.pin_edit = Some(PinEdit { index: Some(i), part: pin.part.clone(), at: pin.at, note, original, error: None, screen, focus: true });
             }
         }
     }
@@ -2386,7 +2430,7 @@ impl State {
         if steps.is_empty() {
             return (ui.visuals().weak_text_color(), "No steps yet");
         }
-        let mut status = (egui::Color32::from_rgb(70, 170, 90), "Built");
+        let mut status = (settings::good_color(ui.visuals()), "Built");
         for step in &steps {
             match self.results.get(&(part.name.clone(), step.id.to_owned())) {
                 Some(e) if !e.stale && !e.result.ok => {
@@ -2497,7 +2541,6 @@ impl State {
             Some(PartAction::Import) => self.import_step_dialog(),
             None => {}
         }
-        self.rename_window(ui.ctx());
     }
 
     /// Show only these parts.
@@ -2680,7 +2723,20 @@ impl State {
                             if self.review.is_some() && !self.review_before.contains(&part.name) {
                                 detail += " · new";
                             }
-                            ui.weak(detail);
+                            // The dot's meaning in words too, for whoever can't tell the colours apart.
+                            let state = self.part_status(ui, part).1;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak(detail);
+                                match state {
+                                    "A step failed" => {
+                                        ui.colored_label(ui.visuals().error_fg_color, "failed");
+                                    }
+                                    "Rebuilding" => {
+                                        ui.weak("rebuilding");
+                                    }
+                                    _ => {}
+                                }
+                            });
                         });
                 })
                 .response;
@@ -2950,6 +3006,15 @@ impl State {
                             paint_dot(ui, color, hint);
                             ui.strong(format!("{}  {}", i + 1, step.label));
                         });
+                        match status_dot(ui, entry).1 {
+                            "Failed" => {
+                                ui.colored_label(ui.visuals().error_fg_color, "Failed");
+                            }
+                            "Rebuilding" => {
+                                ui.weak("Rebuilding");
+                            }
+                            _ => {}
+                        }
                         if let Some(text) = entry.and_then(|e| volume_delta(&e.result)) {
                             ui.weak(text);
                         }
@@ -3017,7 +3082,6 @@ impl State {
             let target = RenameTarget::Step { part: part_name, feature, label: label.clone() };
             self.rename = Some((target, label, None));
         }
-        self.rename_window(ui.ctx());
     }
 }
 
@@ -3321,7 +3385,7 @@ fn paint_dot(ui: &mut egui::Ui, color: egui::Color32, hint: &str) {
 fn status_dot(ui: &egui::Ui, entry: Option<&Entry>) -> (egui::Color32, &'static str) {
     match entry {
         Some(e) if e.stale => (ui.visuals().weak_text_color(), "Rebuilding"),
-        Some(e) if e.result.ok => (egui::Color32::from_rgb(70, 170, 90), "Built"),
+        Some(e) if e.result.ok => (settings::good_color(ui.visuals()), "Built"),
         Some(_) => (ui.visuals().error_fg_color, "Failed"),
         None => (ui.visuals().weak_text_color(), "Not built"),
     }

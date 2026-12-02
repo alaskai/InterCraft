@@ -18,8 +18,11 @@ fn path(project: &Path) -> PathBuf {
 /// in the project folder, so it could have come from anywhere: it is size-checked
 /// here, and every part of it is checked again by whoever uses it.
 pub fn load(project: &Path) -> Option<Value> {
-    let path = path(project);
-    if std::fs::metadata(&path).ok()?.len() > MAX_BYTES {
+    read(&path(project))
+}
+
+fn read(path: &Path) -> Option<Value> {
+    if std::fs::metadata(path).ok()?.len() > MAX_BYTES {
         return None;
     }
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
@@ -41,9 +44,24 @@ pub fn save(project: &Path, messages: Value, sessions: &Value, cost: Option<f64>
     })
 }
 
-/// Forget the saved chat (New chat).
-pub fn clear(project: &Path) {
-    let _ = std::fs::remove_file(path(project));
+fn previous(project: &Path) -> PathBuf {
+    path(project).with_file_name("chat.previous.json")
+}
+
+/// New chat puts the saved one to one side instead of deleting it, so it can be taken
+/// back. True when there was one.
+pub fn set_aside(project: &Path) -> bool {
+    std::fs::rename(path(project), previous(project)).is_ok()
+}
+
+/// Whether a chat that New chat set aside can be brought back.
+pub fn has_previous(project: &Path) -> bool {
+    !path(project).exists() && read(&previous(project)).is_some()
+}
+
+/// Make the set-aside chat the current one again.
+pub fn bring_back(project: &Path) -> bool {
+    has_previous(project) && std::fs::rename(previous(project), path(project)).is_ok()
 }
 
 #[cfg(test)]
@@ -68,8 +86,13 @@ mod tests {
             std::fs::write(path(&dir), bad).unwrap();
             assert!(load(&dir).is_none(), "accepted {bad}");
         }
-        clear(&dir);
-        assert!(!path(&dir).exists());
+        save(&dir, json!([{ "user": "keep me" }]), &Value::Null, None).unwrap();
+        assert!(!has_previous(&dir));
+        assert!(set_aside(&dir));
+        assert!(!path(&dir).exists() && has_previous(&dir));
+        assert!(bring_back(&dir));
+        assert_eq!(load(&dir).unwrap()["messages"][0]["user"], "keep me");
+        assert!(!has_previous(&dir) && !bring_back(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

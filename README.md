@@ -212,7 +212,7 @@ There are four ways in. All use the same tools, so the model behaves the same ei
 
 **Next steps.** The model ends a finished reply with up to three short suggestions ("Add M4 mounting holes", "Run print check"). They show as buttons under the newest reply; click one to send it.
 
-When the model (or anything outside the app, such as a Claude Code terminal or a text editor) changes the project, the parts it changed keep an orange outline of how they were, drawn through the model so a change hidden inside a part still shows. A small panel says how many parts changed: Keep clears the outline, Undo all goes back to before the changes, and Hide outline hides it for a moment. Deleted parts stay as an outline too. The outline is only in your view, never in the pictures the model takes.
+When the model (or anything outside the app, such as a Claude Code terminal or a text editor) changes the project, the parts it changed keep an orange outline of how they were, drawn through the model so a change hidden inside a part still shows. A small panel lists those changes and marks new parts: Keep closes it, Undo all takes back exactly what is listed, and Hide outline hides the outline for a moment. Making a change yourself keeps the listed ones and closes the panel, so Undo all can never take your own work. Deleted parts stay as an outline too. The outline is only in your view, never in the pictures the model takes.
 
 While it works, a caption at the bottom of the 3D view says what it is doing in plain words (worded to your explanation level), and changes made from a Claude Code terminal get a caption too. In the chat you see its short notes between steps, each tool call with its result (green for built, red for failed), and the viewer follows the part being edited. Replies are formatted (headings, lists, tables, code). When a choice is genuinely yours, the model can ask with clickable options, and your pick goes back as your next message. The size of the last request and how much came from the prompt cache show under the buttons, with an estimate of what the last reply and the whole conversation cost:
 
@@ -240,7 +240,7 @@ The chat is saved with the project, in `.intercraft/chat.json`, after every repl
 | Anthropic API, OpenAI-compatible server | The saved conversation is sent again. Pictures are left out to keep the file small, and the oldest turns go first if it grows past about 1.5 MB. |
 | Claude Code | The same Claude Code session is resumed. If Claude Code no longer has it (cleared, or another computer), a new session starts with a written recap of the chat. |
 
-The file holds the conversation only, never keys or settings. Long tool results are shortened in the copy you see. New chat deletes it. Each project keeps its own chat.
+The file holds the conversation only, never keys or settings. Long tool results are shortened in the copy you see. New chat sets it aside as `chat.previous.json`, and Bring it back restores it until you send a new message. Each project keeps its own chat.
 
 To test the chat without an API key or any cost, run the mock server in `dev/mock_anthropic.py` and point the app at it with `INTERCRAFT_ANTHROPIC_URL`. The script's header explains how.
 

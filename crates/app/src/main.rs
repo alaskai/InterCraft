@@ -103,6 +103,27 @@ struct Entry {
     pose: Option<Pose>,
 }
 
+/// The tool panels down the right of the view.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tool {
+    Fit,
+    Print,
+    Motion,
+}
+
+impl Tool {
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Fit => "fit check",
+            Tool::Print => "print check",
+            Tool::Motion => "motion",
+        }
+    }
+}
+
+/// A view narrower than this has room for only one tool panel at a time.
+const NARROW_VIEW: f32 = 640.0;
+
 /// A pin note being written (no index) or changed.
 struct PinEdit {
     index: Option<usize>,
@@ -110,8 +131,19 @@ struct PinEdit {
     /// In the part's own frame.
     at: [f64; 3],
     note: String,
+    /// The note as it was when the editor opened.
+    original: String,
+    /// Why the last save didn't happen, shown in the editor.
+    error: Option<String>,
     /// Where on screen to show the editor.
     screen: egui::Pos2,
+}
+
+impl PinEdit {
+    /// Typed but not saved, so it mustn't be thrown away.
+    fn unsaved(&self) -> bool {
+        self.note.trim() != self.original.trim()
+    }
 }
 
 struct State {
@@ -155,6 +187,12 @@ struct State {
     /// Changes made outside the app (by the model, or by hand) not yet kept or undone:
     /// the history entry from before them, if there was one.
     review: Option<Option<u64>>,
+    /// Part names when the review began, to tell new parts apart.
+    review_before: std::collections::BTreeSet<String>,
+    /// The tool panel opened last: the one kept expanded when the view is narrow.
+    tool_focus: Tool,
+    /// Where the caption over the view was drawn, if it showed.
+    caption_rect: Option<egui::Rect>,
     /// The user's notes stuck on the model (pins.json).
     pins: Vec<intercraft_core::pins::Pin>,
     /// The right-click menu: where it opened, what was under the pointer, and whether
@@ -241,6 +279,9 @@ impl App {
             own_edit: false,
             reference: None,
             review: None,
+            review_before: Default::default(),
+            tool_focus: Tool::Fit,
+            caption_rect: None,
             pins: Vec::new(),
             menu: None,
             pin_edit: None,
@@ -606,6 +647,11 @@ impl State {
         let mut loaded = LoadedProject::load(&self.project_dir)?;
         let result = change(&mut loaded);
         drop(lock);
+        // The user's own change accepts what was being reviewed: Undo all must never
+        // take their edits along with the model's.
+        if result.is_ok() {
+            self.end_review();
+        }
         // The status bar already says what changed; the caption is for changes from elsewhere.
         self.own_edit = true;
         self.reload_project();
@@ -772,6 +818,10 @@ impl State {
     /// saving it. A new preview goes out only when the last one has finished, so a
     /// fast drag never queues up a backlog of builds.
     fn send_preview(&mut self) {
+        // Dragging a value is the user's own edit, and its previews mustn't draw outlines.
+        if self.param_drag.is_some() {
+            self.end_review();
+        }
         let Some(drag) = &mut self.param_drag else { return };
         if drag.sent == Some(drag.value) || self.building.contains(&drag.part) {
             return;
@@ -889,7 +939,9 @@ impl State {
                         && ui.selectable_label(self.motion.open, "Motion").on_hover_text("Move the hinges and sliders").clicked()
                     {
                         self.motion.open = !self.motion.open;
-                        if !self.motion.open {
+                        if self.motion.open {
+                            self.tool_focus = Tool::Motion;
+                        } else {
                             self.motion.stop();
                         }
                     }
@@ -905,15 +957,18 @@ impl State {
         self.toolbar = used.response.rect;
 
         self.section_panel(ui, rect);
-        let fit = self.fit_panel(ui, rect);
-        let print = self.print_panel(ui, rect);
-        self.motion_panel(ui, rect, print, fit);
-        self.caption_ui(ui, rect);
-        self.review_panel(ui, rect);
+        let column = self.tool_column(ui, rect);
+        // Everything along the bottom keeps to the left of the tool panels.
+        let right = column.map_or(rect.right(), |c| c.left() - 8.0);
+        self.caption_ui(ui, rect, right);
+        self.review_panel(ui, rect, right);
         self.pins_ui(ui, rect);
         if let Some(pos) = input.context {
             self.menu = Some((pos, self.viewport.pick(pos), true));
-            self.pin_edit = None;
+            // A note being written is never thrown away by opening the menu.
+            if self.pin_edit.as_ref().is_some_and(|e| !e.unsaved()) {
+                self.pin_edit = None;
+            }
         }
         self.viewport_menu(ui);
 
@@ -963,10 +1018,11 @@ impl State {
             }
         }
 
-        let panel = egui::Rect::from_min_size(egui::pos2(rect.left() + 8.0, self.below_toolbar(rect)), egui::vec2(320.0, 170.0));
+        let width = (right - rect.left() - 16.0).clamp(200.0, 320.0);
+        let panel = egui::Rect::from_min_size(egui::pos2(rect.left() + 8.0, self.below_toolbar(rect)), egui::vec2(width, 170.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width(300.0);
+                ui.set_max_width(width - 20.0);
                 self.measure.panel_ui(ui);
             });
         });
@@ -1109,6 +1165,9 @@ impl State {
             }
             (Some(_), _) => None,
         };
+        if self.print_check.is_some() {
+            self.tool_focus = Tool::Print;
+        }
     }
 
     /// Send the print check once the part has been built.
@@ -1132,17 +1191,67 @@ impl State {
         }
     }
 
-    /// The print check's findings, bottom left of the viewport, with numbered markers.
-    /// Returns where the panel was drawn, so the Motion panel can keep clear of it.
-    fn print_panel(&mut self, ui: &mut egui::Ui, rect: egui::Rect) -> Option<egui::Rect> {
-        let can_ask = self.chat.can_ask();
-        // Narrower when the Motion panel shares the bottom edge.
-        let room = rect.width() - 68.0 - if self.motion.open { 296.0 } else { 0.0 };
-        let width = room.clamp(260.0, 380.0).min(rect.width() - 16.0);
-        let Some(check) = &mut self.print_check else { return None };
-        let painter = ui.painter_at(rect);
-        let markers = if self.viewport.hide_overlays { Vec::new() } else { check.markers() };
-        for (number, at, kind) in markers {
+    /// Fit check, Print check and Motion, stacked in one scrolling column down the right
+    /// of the view so they never cover each other. In a narrow view only the one opened
+    /// last is expanded, so the model stays in sight. Returns the column's area.
+    fn tool_column(&mut self, ui: &mut egui::Ui, rect: egui::Rect) -> Option<egui::Rect> {
+        let open: Vec<Tool> = [(Tool::Fit, self.fit.is_some()), (Tool::Print, self.print_check.is_some()), (Tool::Motion, self.motion.open)]
+            .into_iter()
+            .filter_map(|(tool, open)| open.then_some(tool))
+            .collect();
+        if self.motion.open {
+            if let Some(project) = self.shown_project().map(|p| p.into_owned()) {
+                self.draw_joint_axes(ui, rect, &project);
+            }
+        }
+        let view = ui.painter_at(rect);
+        self.print_markers(&view);
+        let last = *open.last()?;
+        let focus = if open.contains(&self.tool_focus) { self.tool_focus } else { last };
+        let narrow = rect.width() < NARROW_VIEW;
+        let top = self.right_column_top(rect) + if self.viewport.section.is_some() { 74.0 } else { 0.0 };
+        let width = (rect.width() - 16.0).min(320.0);
+        let column = egui::Rect::from_min_max(egui::pos2(rect.right() - width - 8.0, top), rect.right_bottom() - egui::vec2(8.0, 8.0));
+        let (mut question, mut moved) = (None, None);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+            egui::ScrollArea::vertical().id_salt("tool column").auto_shrink([false, true]).show(ui, |ui| {
+                for &tool in &open {
+                    ui.push_id(tool.name(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            if narrow && tool != focus {
+                                if ui.button(format!("Show {}", tool.name())).clicked() {
+                                    self.tool_focus = tool;
+                                }
+                                return;
+                            }
+                            ui.set_width(ui.available_width());
+                            match tool {
+                                Tool::Fit => self.fit_contents(ui, &view),
+                                Tool::Print => question = self.print_contents(ui),
+                                Tool::Motion => moved = self.motion_contents(ui),
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        });
+        if let Some(question) = question {
+            self.ask_chat(&question);
+        }
+        if let Some(motion::MotionAction::Set(name, value)) = moved {
+            self.set_joint(&name, value);
+        }
+        Some(column)
+    }
+
+    /// Numbered markers on what the print check found.
+    fn print_markers(&mut self, painter: &egui::Painter) {
+        let Some(check) = &mut self.print_check else { return };
+        if self.viewport.hide_overlays {
+            return;
+        }
+        for (number, at, kind) in check.markers() {
             let Some(spot) = self.viewport.project(at) else { continue };
             let colour = match kind.as_str() {
                 "thin wall" => egui::Color32::from_rgb(235, 80, 80),
@@ -1152,19 +1261,44 @@ impl State {
             painter.circle(spot, 9.0, colour, egui::Stroke::new(1.5, egui::Color32::WHITE));
             painter.text(spot, egui::Align2::CENTER_CENTER, number.to_string(), egui::FontId::proportional(11.0), egui::Color32::WHITE);
         }
-        let left = if width + 68.0 <= rect.width() { 60.0 } else { 8.0 };
-        let panel = egui::Rect::from_min_size(rect.left_bottom() + egui::vec2(left, -238.0), egui::vec2(width, 230.0));
-        let mut action = None;
-        let used = ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(width - 20.0);
-                action = check.panel_ui(ui, can_ask);
-            });
-        });
-        if let Some(print_panel::PrintAction::Ask(question)) = action {
-            self.ask_chat(&question);
+    }
+
+    /// The print check's findings. Returns a question for the chat, if one was asked.
+    fn print_contents(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let can_ask = self.chat.can_ask();
+        if let Some(print_panel::PrintAction::Ask(question)) = self.print_check.as_mut()?.panel_ui(ui, can_ask) {
+            return Some(question);
         }
-        Some(used.response.rect)
+        None
+    }
+
+    /// The fit check's results, with the gap of the row under the pointer drawn in the view.
+    fn fit_contents(&mut self, ui: &mut egui::Ui, view: &egui::Painter) {
+        let Some(fit) = &mut self.fit else { return };
+        let hovered = fit.panel_ui(ui);
+        if let Some((a, b)) = hovered.filter(|_| !self.viewport.hide_overlays) {
+            if let (Some(sa), Some(sb)) = (self.viewport.project(a), self.viewport.project(b)) {
+                view.line_segment([sa, sb], egui::Stroke::new(2.0, egui::Color32::WHITE));
+                view.circle_filled(sa, 3.5, egui::Color32::from_rgb(240, 150, 40));
+                view.circle_filled(sb, 3.5, egui::Color32::from_rgb(40, 190, 230));
+            }
+        }
+    }
+
+    /// Joint sliders and Play.
+    fn motion_contents(&mut self, ui: &mut egui::Ui) -> Option<motion::MotionAction> {
+        let loaded = self.project.as_ref()?;
+        self.motion.panel_ui(ui, &loaded.project)
+    }
+
+    /// Keep a joint where it was dragged to.
+    fn set_joint(&mut self, name: &str, value: f64) {
+        let unit = self.project.as_ref().and_then(|p| p.project.joint(name)).map_or("", |j| j.kind.unit());
+        let edit = intercraft_core::JointEdit { at: Some(value), ..Default::default() };
+        match self.edit_project(|p| p.edit_joint(name, edit).and_then(|()| p.save())) {
+            Ok(()) => self.worker_status = format!("Moved {name} to {}{unit}. Ctrl+Z undoes it.", measure::mm(value)),
+            Err(e) => self.worker_status = format!("Couldn't move {name}: {e:#}"),
+        }
     }
 
     /// The project as shown right now: saved, or with a joint being dragged or played.
@@ -1201,46 +1335,6 @@ impl State {
         }
         if self.motion.animating() {
             ctx.request_repaint();
-        }
-    }
-
-    /// Joint sliders and Play, bottom right of the viewport, with each joint's axis
-    /// drawn in the 3D view.
-    fn motion_panel(&mut self, ui: &mut egui::Ui, rect: egui::Rect, print: Option<egui::Rect>, fit: Option<egui::Rect>) {
-        if !self.motion.open {
-            return;
-        }
-        let Some(project) = self.shown_project().map(|p| p.into_owned()) else { return };
-        self.draw_joint_axes(ui, rect, &project);
-        let Some(loaded) = &self.project else { return };
-        let rows = loaded.project.joints.len().max(1) as f32;
-        let height = (64.0 + rows * 72.0).min(rect.height() - 60.0);
-        let mut panel = egui::Rect::from_min_size(rect.right_bottom() + egui::vec2(-288.0, -height - 8.0), egui::vec2(280.0, height));
-        // Too narrow to sit beside the print check: stack on top of it, as long as that
-        // keeps clear of the toolbar and the fit panel. A tiny view can't fit them all.
-        if let Some(other) = print.filter(|r| r.intersects(panel)) {
-            let stacked = panel.translate(egui::vec2(0.0, other.top() - 8.0 - panel.bottom()));
-            let ceiling = fit.filter(|f| f.x_range().intersects(stacked.x_range())).map_or(self.below_toolbar(rect), |f| f.bottom() + 8.0);
-            if stacked.top() >= ceiling {
-                panel = stacked;
-            }
-        }
-        let mut action = None;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(260.0);
-                egui::ScrollArea::vertical().id_salt("motion joints").max_height(height - 20.0).show(ui, |ui| {
-                    action = self.motion.panel_ui(ui, &loaded.project);
-                });
-            });
-        });
-        if let Some(motion::MotionAction::Set(name, value)) = action {
-            let unit = loaded.project.joint(&name).map_or("", |j| j.kind.unit());
-            let edit = intercraft_core::JointEdit { at: Some(value), ..Default::default() };
-            match self.edit_project(|p| p.edit_joint(&name, edit).and_then(|()| p.save())) {
-                Ok(()) => self.worker_status = format!("Moved {name} to {}{unit}. Ctrl+Z undoes it.", measure::mm(value)),
-                Err(e) => self.worker_status = format!("Couldn't move {name}: {e:#}"),
-            }
         }
     }
 
@@ -1307,6 +1401,9 @@ impl State {
             None => Some(fit::FitCheck::default()),
             Some(_) => None,
         };
+        if self.fit.is_some() {
+            self.tool_focus = Tool::Fit;
+        }
         self.viewport.set_overlays(&[]);
     }
 
@@ -1335,32 +1432,6 @@ impl State {
         }
     }
 
-    /// Results of the fit check, with the gap of the
-    /// row under the pointer drawn in the 3D view.
-    /// Returns where the panel was drawn.
-    fn fit_panel(&mut self, ui: &mut egui::Ui, rect: egui::Rect) -> Option<egui::Rect> {
-        // Top right, under the section controls when those are showing.
-        let top = self.right_column_top(rect) + if self.viewport.section.is_some() { 70.0 } else { 0.0 };
-        let Some(fit) = &mut self.fit else { return None };
-        let panel = egui::Rect::from_min_size(egui::pos2(rect.right() - 328.0, top), egui::vec2(320.0, 220.0));
-        let mut hovered = None;
-        let used = ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(300.0);
-                hovered = fit.panel_ui(ui);
-            });
-        });
-        if let Some((a, b)) = hovered.filter(|_| !self.viewport.hide_overlays) {
-            if let (Some(sa), Some(sb)) = (self.viewport.project(a), self.viewport.project(b)) {
-                let painter = ui.painter_at(rect);
-                painter.line_segment([sa, sb], egui::Stroke::new(2.0, egui::Color32::WHITE));
-                painter.circle_filled(sa, 3.5, egui::Color32::from_rgb(240, 150, 40));
-                painter.circle_filled(sb, 3.5, egui::Color32::from_rgb(40, 190, 230));
-            }
-        }
-        Some(used.response.rect)
-    }
-
     /// Just under the toolbar, wherever it ended up.
     fn below_toolbar(&self, rect: egui::Rect) -> f32 {
         self.toolbar.bottom().max(rect.top() + 38.0) + 8.0
@@ -1374,13 +1445,16 @@ impl State {
     }
 
     /// What is being done to the model right now, at the bottom of the 3D view.
-    fn caption_ui(&self, ui: &egui::Ui, rect: egui::Rect) {
+    fn caption_ui(&mut self, ui: &egui::Ui, rect: egui::Rect, right: f32) {
+        self.caption_rect = None;
         let Some((text, alpha)) = self.chat.caption().or_else(|| self.outside_caption.shown()) else { return };
         let painter = ui.painter_at(rect);
-        let width = (rect.width() - 80.0).clamp(120.0, 640.0);
+        let area = egui::Rect::from_min_max(rect.min, egui::pos2(right, rect.bottom()));
+        let width = (area.width() - 40.0).clamp(120.0, 640.0);
         let galley = painter.layout(text.to_owned(), egui::FontId::proportional(15.0), egui::Color32::WHITE.gamma_multiply(alpha), width);
         let size = galley.size() + egui::vec2(24.0, 14.0);
-        let plate = egui::Rect::from_center_size(rect.center_bottom() - egui::vec2(0.0, 26.0 + size.y / 2.0), size);
+        let plate = egui::Rect::from_center_size(area.center_bottom() - egui::vec2(0.0, 26.0 + size.y / 2.0), size);
+        self.caption_rect = Some(plate);
         painter.rect_filled(plate, 8.0, egui::Color32::from_black_alpha((200.0 * alpha) as u8));
         painter.galley(plate.min + egui::vec2(12.0, 7.0), galley, egui::Color32::WHITE);
         // Keep drawing while it fades.
@@ -1475,6 +1549,8 @@ impl State {
                 if fresh && self.review.is_none() {
                     self.review = Some(self.history.head);
                     self.viewport.ghosting = true;
+                    let parts = self.project.iter().flat_map(|p| &p.project.parts);
+                    self.review_before = parts.map(|p| p.name.clone()).collect();
                 }
                 if let (true, false, Some(entry)) = (fresh, self.chat.busy(), newest) {
                     self.outside_caption.set(entry.label.clone());
@@ -1748,6 +1824,13 @@ impl State {
             menu.2 = false;
         }
         let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let pin_blocked = if self.pin_edit.as_ref().is_some_and(PinEdit::unsaved) {
+            Some("Save or cancel the note you're writing first.")
+        } else if self.pins.len() >= intercraft_core::pins::MAX_PINS {
+            Some("This project has all the pins it can hold. Delete one first.")
+        } else {
+            None
+        };
         let area = egui::Area::new(egui::Id::new("viewport_menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
             egui::Frame::menu(ui.style()).show(ui, |ui| {
                 ui.set_min_width(170.0);
@@ -1767,9 +1850,13 @@ impl State {
                         if item(ui, "Ask about this") {
                             self.request_reference(hit.clone());
                         }
-                        if item(ui, "Add a pin here") {
+                        if let Some(why) = pin_blocked {
+                            ui.add_enabled(false, egui::Button::new("Add a pin here").frame(false));
+                            ui.weak(why);
+                        } else if item(ui, "Add a pin here") {
                             if let Some(at) = self.part_local(&part, hit.pos) {
-                                self.pin_edit = Some(PinEdit { index: None, part: part.clone(), at, note: String::new(), screen: pos });
+                                let (note, original) = (String::new(), String::new());
+                                self.pin_edit = Some(PinEdit { index: None, part: part.clone(), at, note, original, error: None, screen: pos });
                             }
                         }
                         if item(ui, "Measure from here") {
@@ -1840,8 +1927,19 @@ impl State {
             response.on_hover_text(format!("{} (on {}). Click to edit.", pin.note, pin.part));
         }
         if let Some((i, screen)) = clicked {
-            let pin = &self.pins[i];
-            self.pin_edit = Some(PinEdit { index: Some(i), part: pin.part.clone(), at: pin.at, note: pin.note.clone(), screen });
+            match &mut self.pin_edit {
+                // Opening another pin mustn't throw away what is being typed.
+                Some(edit) if edit.unsaved() => {
+                    if edit.index != Some(i) {
+                        edit.error = Some("Save or cancel this note first.".to_owned());
+                    }
+                }
+                _ => {
+                    let pin = &self.pins[i];
+                    let (note, original) = (pin.note.clone(), pin.note.clone());
+                    self.pin_edit = Some(PinEdit { index: Some(i), part: pin.part.clone(), at: pin.at, note, original, error: None, screen });
+                }
+            }
         }
         self.pin_editor(ui);
     }
@@ -1861,6 +1959,9 @@ impl State {
                         .char_limit(intercraft_core::pins::MAX_NOTE_CHARS),
                 );
                 field.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Pin note"));
+                if let Some(error) = &edit.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
                 ui.horizontal(|ui| {
                     save = ui.add_enabled(!edit.note.trim().is_empty(), egui::Button::new("Save")).clicked();
                     if edit.index.is_some() {
@@ -1870,61 +1971,125 @@ impl State {
                 });
             });
         });
-        if !(save || delete || cancel) {
+        if cancel {
+            self.pin_edit = None;
             return;
         }
-        let Some(edit) = self.pin_edit.take() else { return };
+        let Some(edit) = self.pin_edit.as_ref().filter(|_| save || delete) else { return };
         let mut pins = self.pins.clone();
-        let pin = intercraft_core::pins::Pin { part: edit.part, at: edit.at, note: edit.note.trim().to_owned() };
-        match (save, edit.index) {
-            (true, Some(i)) => pins[i] = pin,
-            (true, None) => pins.push(pin),
-            (false, Some(i)) if delete => {
+        let pin = intercraft_core::pins::Pin { part: edit.part.clone(), at: edit.at, note: edit.note.trim().to_owned() };
+        match edit.index.filter(|&i| i < pins.len()) {
+            Some(i) if delete => {
                 pins.remove(i);
             }
-            _ => return,
+            Some(i) => pins[i] = pin,
+            None => pins.push(pin),
         }
         match intercraft_core::pins::save(&self.project_dir, &pins) {
-            Ok(()) => self.pins = pins,
-            Err(e) => self.worker_status = format!("Couldn't save the pin: {e:#}"),
+            Ok(()) => {
+                self.pins = pins;
+                self.pin_edit = None;
+            }
+            // The editor stays open with the note, so nothing typed is lost.
+            Err(e) => {
+                if let Some(edit) = self.pin_edit.as_mut() {
+                    edit.error = Some(format!("Couldn't save the pin: {e:#}"));
+                }
+            }
         }
     }
 
-    /// What changed since the review started, with the old outlines: keep it or undo it all.
-    fn review_panel(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+    /// The changes since the review began, newest last: exactly what Undo all takes back.
+    fn review_changes(&self) -> Vec<String> {
+        let (Some(from), Some(head)) = (self.review, self.history.head) else { return Vec::new() };
+        let after = self.history.entries.iter().filter(|e| from.is_none_or(|f| e.number > f) && e.number <= head);
+        after.map(|e| e.label.clone()).collect()
+    }
+
+    /// Parts that weren't there when the review began.
+    fn new_parts(&self) -> Vec<String> {
+        if self.review.is_none() {
+            return Vec::new();
+        }
+        let parts = self.project.iter().flat_map(|p| &p.project.parts);
+        parts.filter(|p| !self.review_before.contains(&p.name)).map(|p| p.name.clone()).collect()
+    }
+
+    /// What changed since the review started: keep it, or undo all of it.
+    fn review_panel(&mut self, ui: &mut egui::Ui, rect: egui::Rect, right: f32) {
         let Some(from) = self.review else { return };
-        let changed = self.viewport.ghost_count();
-        if changed == 0 {
+        let changes = self.review_changes();
+        if changes.is_empty() {
+            // Undone some other way: there is nothing left to look at.
+            self.end_review();
             return;
         }
-        let panel = egui::Rect::from_min_size(egui::pos2(rect.left() + 8.0, rect.bottom() - 118.0), egui::vec2(300.0, 70.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                let parts = if changed == 1 { "1 part".to_owned() } else { format!("{changed} parts") };
-                ui.label(format!("{parts} changed. The orange outline shows how they were."));
-                ui.horizontal(|ui| {
-                    if ui.button("Keep").on_hover_text("Keep the changes and clear the outline").clicked() {
-                        self.end_review();
+        let added = self.new_parts();
+        let painter = ui.painter_at(rect);
+        for name in &added {
+            let spot = self.viewport.part_centre(name).and_then(|c| self.viewport.project(c.into()));
+            // Never on top of the tool panels.
+            if let Some(spot) = spot.filter(|s| rect.contains(*s) && s.x + 17.0 < right) {
+                let tag = egui::Rect::from_center_size(spot, egui::vec2(34.0, 18.0));
+                painter.rect_filled(tag, 4.0, egui::Color32::from_rgb(40, 120, 60));
+                painter.text(spot, egui::Align2::CENTER_CENTER, "new", egui::FontId::proportional(12.0), egui::Color32::WHITE);
+            }
+        }
+        let outlined = self.viewport.ghost_count();
+        let busy = self.chat.busy();
+        let width = (right - rect.left() - 36.0).clamp(180.0, 300.0);
+        let (mut keep, mut undo) = (false, false);
+        egui::Area::new(egui::Id::new("review"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(egui::pos2(rect.left() + 8.0, rect.bottom() - 96.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.strong(format!("{} to review", plural(changes.len(), "change")));
+                    for label in changes.iter().rev().take(3) {
+                        ui.label(format!("• {label}"));
                     }
-                    let can_undo = from.is_some() && !self.chat.busy();
-                    let tip = if self.chat.busy() { "Wait for the reply to finish" } else { "Go back to before these changes" };
-                    if ui.add_enabled(can_undo, egui::Button::new("Undo all")).on_hover_text(tip).clicked() {
-                        self.end_review();
-                        if let Some(number) = from {
-                            self.go_to(number);
+                    if changes.len() > 3 {
+                        ui.weak(format!("and {} earlier", changes.len() - 3));
+                    }
+                    if outlined > 0 {
+                        ui.weak("Orange outline: how changed parts were.");
+                    }
+                    if !added.is_empty() {
+                        ui.weak(format!("New: {}", added.join(", ")));
+                    }
+                    if busy {
+                        ui.weak("Undo all waits for the reply to finish.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        keep = ui.button("Keep").on_hover_text("Keep the changes and close the review").clicked();
+                        let why = if busy { "Wait for the reply to finish" } else { "There is nothing earlier to go back to" };
+                        undo = ui
+                            .add_enabled(from.is_some() && !busy, egui::Button::new("Undo all"))
+                            .on_hover_text("Take back every change listed above")
+                            .on_disabled_hover_text(why)
+                            .clicked();
+                        if outlined > 0 {
+                            let shown = self.viewport.show_ghosts;
+                            if ui.button(if shown { "Hide outline" } else { "Show outline" }).clicked() {
+                                self.viewport.show_ghosts = !shown;
+                            }
                         }
-                    }
-                    let shown = self.viewport.show_ghosts;
-                    if ui.button(if shown { "Hide outline" } else { "Show outline" }).clicked() {
-                        self.viewport.show_ghosts = !shown;
-                    }
+                    });
                 });
             });
-        });
+        if keep || undo {
+            self.end_review();
+        }
+        if let (true, Some(number)) = (undo, from) {
+            self.go_to(number);
+        }
     }
 
     fn end_review(&mut self) {
         self.review = None;
+        self.review_before.clear();
         self.viewport.clear_ghosts();
     }
 
@@ -2350,6 +2515,9 @@ impl State {
                             }
                             if hidden {
                                 detail += " · hidden";
+                            }
+                            if self.review.is_some() && !self.review_before.contains(&part.name) {
+                                detail += " · new";
                             }
                             ui.weak(detail);
                         });

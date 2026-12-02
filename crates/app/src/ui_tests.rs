@@ -821,7 +821,7 @@ fn outside_changes_show_their_old_outline_until_kept_or_undone() {
     agent.call("set_param", &width(60.0)).unwrap();
     wait_until(&mut h, "the wider bracket", |app| built(app) && volume(app).is_some_and(|v| v > before));
     assert_eq!(h.state().state.viewport.ghost_count(), 1, "the old outline is kept");
-    assert!(h.query_by_label_contains("1 part changed").is_some());
+    assert!(h.query_by_label_contains("1 change to review").is_some());
     shot(&mut h, "review-outline");
 
     // Undo all goes back to before the change and clears the outline.
@@ -837,7 +837,99 @@ fn outside_changes_show_their_old_outline_until_kept_or_undone() {
     h.run_steps(3);
     assert_eq!(h.state().state.viewport.ghost_count(), 0);
     assert!(volume(h.state()).unwrap() > before);
-    assert!(h.query_by_label_contains("part changed").is_none());
+    assert!(h.query_by_label_contains("to review").is_none());
+}
+
+/// A change from outside the app, with the review it starts.
+fn reviewing(name: &str) -> (Harness<'static, App>, PathBuf, intercraft_tools::ToolHost) {
+    let project = example_project(name);
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let mut agent = intercraft_tools::ToolHost::new(project.clone());
+    let wider = serde_json::json!({ "part": "RodBracket", "feature_id": "f010", "name": "width", "value": 60.0 });
+    agent.call("set_param", &wider).unwrap();
+    wait_until(&mut h, "the review", |app| app.state.review.is_some() && built(app) && app.state.viewport.ghost_count() == 1);
+    (h, project, agent)
+}
+
+#[test]
+fn my_own_edit_ends_the_review_so_undo_all_cannot_take_it() {
+    let _one = one_at_a_time();
+    let (mut h, _project, _agent) = reviewing("review-own");
+    h.run_steps(2);
+    assert!(h.query_by_label("Undo all").is_some());
+    h.state_mut().state.rename_part("RodBracket", "Clamp").unwrap();
+    h.run_steps(3);
+    assert!(h.state().state.review.is_none(), "my change accepts the reviewed ones");
+    assert!(h.query_by_label("Undo all").is_none());
+    assert_eq!(h.state().state.viewport.ghost_count(), 0);
+}
+
+#[test]
+fn a_new_part_from_outside_is_listed_in_the_review() {
+    let _one = one_at_a_time();
+    let project = example_project("review-new");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    // Only an addition: nothing already on screen changes, so there is no old outline.
+    let mut agent = intercraft_tools::ToolHost::new(project.clone());
+    agent.call("add_part", &serde_json::json!({ "name": "Spacer" })).unwrap();
+    agent.call("add_feature", &serde_json::json!({ "part": "Spacer", "label": "Body", "code": "part = Box(5, 5, 5)" })).unwrap();
+    wait_until(&mut h, "the new part", |app| built(app) && app.state.shown.contains_key("Spacer"));
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("changes to review").is_some() || h.query_by_label_contains("change to review").is_some());
+    assert!(h.query_by_label_contains("New: Spacer").is_some());
+    assert!(h.query_by_label_contains("· new").is_some(), "the parts list marks it");
+    shot(&mut h, "review-new-part");
+    click(&mut h, "Undo all");
+    wait_until(&mut h, "the part to go", |app| app.state.project.as_ref().is_some_and(|p| p.part("Spacer").is_err()));
+}
+
+#[test]
+fn new_chat_can_be_taken_back() {
+    let _one = one_at_a_time();
+    let project = example_project("new-chat-back");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let chat = &mut h.state_mut().state.chat;
+    chat.add_turn_for_test("make a plate", "Done.");
+    chat.finish_turn("and a lid", serde_json::json!({ "anthropic": { "messages": [{ "role": "user", "content": "make a plate" }] } }));
+    h.run_steps(2);
+    click(&mut h, "New chat");
+    h.run_steps(2);
+    let lines = h.state().state.chat.transcript().0;
+    assert!(!lines.iter().any(|l| l.contains("make a plate")), "{lines:?}");
+    assert!(project.join(".intercraft/chat.previous.json").exists());
+    click(&mut h, "Bring it back");
+    h.run_steps(2);
+    let (lines, restore) = h.state().state.chat.transcript();
+    assert!(lines.iter().any(|l| l == "user: make a plate"), "{lines:?}");
+    assert_eq!(restore.expect("the model gets its memory back")["anthropic"]["messages"][0]["content"], "make a plate");
+    assert!(h.query_by_label("Bring it back").is_none());
+}
+
+#[test]
+fn a_pin_note_survives_a_failed_save_and_a_right_click() {
+    let _one = one_at_a_time();
+    let (mut h, project) = five_part_project("pin-kept");
+    // pins.json as a folder can't be written, like a read-only project.
+    std::fs::create_dir_all(project.join("pins.json")).unwrap();
+    let rect = h.state().state.viewport.camera().4.expect("drawn");
+    right_click(&mut h, rect.center());
+    click(&mut h, "Add a pin here");
+    h.get_by_label("Pin note").click();
+    h.run_steps(2);
+    h.get_by_label("Pin note").type_text("keep me");
+    h.run_steps(2);
+    click(&mut h, "Save");
+    let edit = h.state().state.pin_edit.as_ref().expect("the editor stays open");
+    assert_eq!(edit.note, "keep me");
+    assert!(edit.error.as_deref().is_some_and(|e| e.contains("Couldn't save the pin")), "{:?}", edit.error);
+    // Opening the menu somewhere else doesn't throw the note away either.
+    right_click(&mut h, rect.right_bottom() - egui::vec2(15.0, 15.0));
+    assert_eq!(h.state().state.pin_edit.as_ref().map(|e| e.note.as_str()), Some("keep me"));
+    click(&mut h, "Cancel");
+    assert!(h.state().state.pin_edit.is_none());
 }
 
 #[test]
@@ -2122,19 +2214,41 @@ fn panels_keep_clear_of_the_toolbar_and_each_other() {
         }
         settle(&mut h);
         shot(&mut h, &format!("panels_{name}_window"));
+        // No egui warnings about widgets sharing an id (red boxes over the panels).
+        assert!(id_clashes(&h).is_empty(), "{name}: {:#?}", id_clashes(&h));
 
-        // However small the view, no panel covers the toolbar, which is how panels are closed.
+        // The chat's own header: the model's name gives way to the buttons.
+        let model = h.get_by_label_contains("effort high").rect();
+        assert!(!model.intersects(h.get_by_label("New chat").rect()), "{name}: {model:?}");
+
         let toolbar = h.state().state.toolbar;
         let fit_title = h.query_all_by_label("Fit check").map(|n| n.rect()).find(|r| !toolbar.contains_rect(*r)).unwrap();
-        let print = h.get_by_label_contains("Print check: ").rect().union(h.get_by_label_contains("g of PLA").rect());
-        let motion = h.get_by_label_contains("Drag to move").rect().union(h.get_by_label("Arm pivot").rect());
-        for (panel, what) in [(fit_title, "fit"), (print, "print"), (motion, "motion")] {
+        let (print, motion) = if name == "small" {
+            // Narrow: only the one opened last is expanded, the others are a line each.
+            (h.get_by_label("Show print check").rect(), h.get_by_label("Show motion").rect())
+        } else {
+            (
+                h.get_by_label_contains("Print check: ").rect().union(h.get_by_label_contains("g of PLA").rect()),
+                h.get_by_label_contains("Drag to move").rect().union(h.get_by_label("Arm pivot").rect()),
+            )
+        };
+        // The copy was saved from outside the app, so a review panel is showing too.
+        let review = h.get_by_label_contains("to review").rect().union(h.get_by_label("Keep").rect());
+        let panels = [(fit_title, "fit"), (print, "print"), (motion, "motion"), (review, "review")];
+        for (i, (panel, what)) in panels.iter().enumerate() {
             assert!(!panel.intersects(toolbar), "{name}: the {what} panel covers the toolbar: {panel:?} {toolbar:?}");
+            for (other, also) in &panels[i + 1..] {
+                assert!(!panel.intersects(*other), "{name}: {what} {panel:?} covers {also} {other:?}");
+            }
+            if let Some(caption) = h.state().state.caption_rect {
+                assert!(!panel.intersects(caption), "{name}: {what} {panel:?} covers the caption {caption:?}");
+            }
         }
-        // With room for them, the panels keep clear of each other too.
-        if name == "medium" {
-            assert!(!print.intersects(motion), "{print:?} {motion:?}");
-            assert!(!fit_title.intersects(motion) && !fit_title.intersects(print));
+        if name == "small" {
+            click(&mut h, "Show motion");
+            h.run_steps(2);
+            assert!(h.query_by_label_contains("Drag to move").is_some(), "the chosen panel opens");
+            assert!(h.query_by_label("Show fit check").is_some(), "and the others fold away");
         }
     }
 }

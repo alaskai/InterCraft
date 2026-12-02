@@ -23,6 +23,8 @@ fn sandbox_dirs() -> PathBuf {
         std::env::set_var("INTERCRAFT_CONFIG_DIR", root.join("config"));
         std::env::set_var("INTERCRAFT_PROJECTS_DIR", root.join("projects"));
         std::env::remove_var("ANTHROPIC_API_KEY");
+        // Never the real Claude Code: a test that sends a message must not use anyone's plan.
+        std::env::set_var("INTERCRAFT_CLAUDE_BIN", root.join("no-claude-in-tests.exe"));
         // Tests start past the first-run question, in the advanced layout.
         std::fs::write(root.join("config/settings.json"), r#"{"onboarded": true}"#).unwrap();
     });
@@ -578,6 +580,76 @@ fn settings_and_the_simple_layout_survive_a_restart() {
     assert!(h.query_all_by_label_contains("RodBracket/040_fillet.py").count() == 0, "the snippet path should be hidden");
     assert!(h.query_all_by_label("Move part").count() >= 1 && h.query_all_by_label("Placement").count() == 0);
     shot(&mut h, "simple-layout");
+}
+
+/// The warnings egui draws over widgets that share an id: a red box and "🔥" text.
+fn id_clashes(h: &Harness<'static, App>) -> Vec<String> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.text.starts_with('🔥') => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_busy_chat_draws_without_id_clashes() {
+    let _one = one_at_a_time();
+    let project = example_project("chat-clash");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    h.state_mut().state.chat.add_everything_for_test();
+    for _ in 0..4 {
+        h.step();
+        let clashes = id_clashes(&h);
+        assert!(clashes.is_empty(), "{clashes:#?}");
+    }
+}
+
+#[test]
+fn typing_at_in_the_chat_lists_parts_to_pick() {
+    let _one = one_at_a_time();
+    let (mut h, _project) = five_part_project("mentions");
+    let hint = "Chat message";
+    h.get_by_label(hint).click();
+    h.run_steps(2);
+    h.get_by_label(hint).type_text("make @le");
+    h.run_steps(2);
+    assert_eq!(h.state().state.chat.input_text(), "make @le", "typing reached the box");
+    // Enter picks the highlighted suggestion instead of sending.
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().state.chat.input_text(), "make @Leaf ");
+    h.get_by_label(hint).type_text("touch @ki");
+    h.run_steps(2);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    let input = h.state().state.chat.input_text().to_owned();
+    assert_eq!(input, "make @Leaf touch @kit ", "a group that starts with the letters comes first");
+    // What the model is told about them.
+    let note = crate::mention::note(&input, &h.state().state.mentionables()).unwrap();
+    assert!(note.contains("part 'Leaf' in group 'kit/Hinge'") && note.contains("mm, centred at ("), "{note}");
+    assert!(note.contains("group 'kit' (4 parts)"), "{note}");
+}
+
+#[test]
+fn a_reply_says_what_it_is_doing_while_it_runs() {
+    let _one = one_at_a_time();
+    let project = example_project("doing");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let chat = &mut h.state_mut().state.chat;
+    chat.inject(intercraft_llm::ChatEvent::ReplyStarted { model: "m".into() });
+    assert_eq!(chat.doing(), "Thinking");
+    chat.inject(intercraft_llm::ChatEvent::NoteDelta("Planning the bore".into()));
+    assert_eq!(chat.doing(), "Thinking");
+    chat.inject(intercraft_llm::ChatEvent::ToolStarted { id: "t".into(), name: "add_feature".into(), input: serde_json::json!({}) });
+    assert_eq!(chat.doing(), "Running add_feature");
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("Running add_feature…").is_some());
+    assert!(h.query_by_label_contains("Planning the bore").is_some(), "the thinking note shows");
 }
 
 #[test]

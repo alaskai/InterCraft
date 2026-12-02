@@ -10,6 +10,7 @@ mod glossary;
 mod import;
 mod markers;
 mod measure;
+mod mention;
 mod menus;
 mod motion;
 mod print_panel;
@@ -1653,6 +1654,43 @@ impl State {
     }
 
     /// Work out which mesh each part should show and upload any that changed.
+    /// Every part and group the chat can @ mention, with what the model is told about each.
+    fn mentionables(&self) -> Vec<mention::Mentionable> {
+        let Some(loaded) = &self.project else { return Vec::new() };
+        let mm = |v: f64| format!("{}", (v * 10.0).round() / 10.0);
+        let mut items: Vec<mention::Mentionable> = loaded
+            .project
+            .parts
+            .iter()
+            .map(|part| {
+                let group = part.group.clone().unwrap_or_default();
+                // The newest step that built gives the size and where the part is.
+                let report = steps(part)
+                    .iter()
+                    .filter_map(|step| self.results.get(&(part.name.clone(), step.id.to_owned())))
+                    .filter(|e| e.result.ok)
+                    .filter_map(|e| e.result.report.as_ref())
+                    .last();
+                let mut about = format!("part '{}'", part.name);
+                if !group.is_empty() {
+                    about += &format!(" in group '{group}'");
+                }
+                if let Some(r) = report {
+                    let size: Vec<String> = (0..3).map(|i| mm(r.bbox_max[i] - r.bbox_min[i])).collect();
+                    let centre: Vec<String> = (0..3).map(|i| mm((r.bbox_max[i] + r.bbox_min[i]) / 2.0)).collect();
+                    about += &format!(", {} mm, centred at ({})", size.join(" x "), centre.join(", "));
+                }
+                mention::Mentionable { name: part.name.clone(), hint: group, about }
+            })
+            .collect();
+        for group in loaded.groups() {
+            let count = loaded.project.parts.iter().filter(|p| intercraft_core::in_group(p.group.as_deref(), &group)).count();
+            let about = format!("group '{group}' ({count} parts)");
+            items.push(mention::Mentionable { name: group, hint: "group".to_owned(), about });
+        }
+        items
+    }
+
     fn sync_meshes(&mut self) {
         if let Some(error) = self.viewport.take_gpu_error() {
             self.worker_status = if self.viewport.gpu_lost() {
@@ -2704,6 +2742,10 @@ impl TabViewer for State {
                     .selected_part
                     .as_ref()
                     .map(|part| format!("Viewer note: the user has part '{part}' selected"));
+                if self.chat.wants_mentions() {
+                    let items = self.mentionables();
+                    self.chat.set_mentionables(items);
+                }
                 self.chat.ui(ui, context);
             }
             Tab::Sketch => {

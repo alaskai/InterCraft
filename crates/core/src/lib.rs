@@ -3,6 +3,7 @@
 
 mod history;
 mod joints;
+pub mod pins;
 
 pub use history::{HistoryEntry, HistoryInfo};
 pub use joints::{Joint, JointEdit, JointKind, Pose, MAX_JOINTS};
@@ -1083,7 +1084,7 @@ fn slug(label: &str) -> String {
 }
 
 /// Skips the write when nothing changed, so file watchers don't fire for no reason.
-fn write_if_changed(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_if_changed(path: &Path, content: &str) -> Result<()> {
     if std::fs::read_to_string(path).is_ok_and(|old| old == content) {
         return Ok(());
     }

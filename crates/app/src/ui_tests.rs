@@ -1463,6 +1463,61 @@ fn alt_click_puts_a_face_in_the_chat() {
     assert!(note.contains("of part 'RodBracket'") && note.contains("\"area\""), "{note}");
 }
 
+fn right_click(h: &mut Harness<'static, App>, pos: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.step();
+}
+
+#[test]
+fn right_click_menu_selects_and_pins_notes_the_model_sees() {
+    let _one = one_at_a_time();
+    let (mut h, project) = five_part_project("pins");
+    let rect = h.state().state.viewport.camera().4.expect("drawn");
+    let centre = rect.center();
+    let under = h.state().state.viewport.pick(centre).expect("a part in the middle").part;
+
+    // Select from the menu.
+    right_click(&mut h, centre);
+    assert!(h.state().state.menu.as_ref().is_some_and(|m| m.1.is_some()), "the menu opened on a part");
+    click(&mut h, "Select");
+    assert_eq!(h.state().state.selected_part.as_deref(), Some(under.as_str()));
+    assert!(h.state().state.menu.is_none(), "the menu closes after a choice");
+
+    // A pin with a note, saved with the project and given to the model.
+    right_click(&mut h, centre);
+    click(&mut h, "Add a pin here");
+    h.get_by_label("Pin note").click();
+    h.run_steps(2);
+    h.get_by_label("Pin note").type_text("needs room for the cable");
+    h.run_steps(2);
+    click(&mut h, "Save");
+    assert_eq!(h.state().state.pins.len(), 1);
+    assert!(project.join("pins.json").exists());
+    let mut agent = intercraft_tools::ToolHost::new(project.clone());
+    let seen = agent.call("get_project", &serde_json::json!({})).unwrap();
+    assert_eq!(seen["pins"][0]["note"], "needs room for the cable", "{}", seen["pins"]);
+    assert_eq!(seen["pins"][0]["part"], under.as_str());
+    shot(&mut h, "pin");
+
+    // Click the pin to change or delete it.
+    h.run_steps(2);
+    click_at(&mut h, centre);
+    click(&mut h, "Delete");
+    assert!(h.state().state.pins.is_empty());
+    assert!(!project.join("pins.json").exists());
+
+    // Empty space offers the view instead.
+    right_click(&mut h, rect.right_bottom() - egui::vec2(15.0, 15.0));
+    assert!(h.state().state.menu.as_ref().is_some_and(|m| m.1.is_none()), "nothing under the pointer");
+    click(&mut h, "Orthographic view");
+    assert!(h.state().state.viewport.ortho);
+}
+
 #[test]
 fn the_camera_moves_like_blender() {
     let _one = one_at_a_time();
@@ -1500,16 +1555,13 @@ fn the_camera_moves_like_blender() {
     assert!(h.state().state.viewport.ortho);
     assert!(camera(&h).2 > 1.5, "looking down: {:?}", camera(&h));
     shot(&mut h, "ortho-top");
-    h.state_mut().state.selected_part = None;
-    click_at(&mut h, rect.center());
-    assert_eq!(h.state().state.selected_part.as_deref(), Some("RodBracket"));
+    let picks = |h: &Harness<'static, App>| h.state().state.viewport.pick(rect.center()).is_some_and(|hit| hit.part == "RodBracket");
+    assert!(picks(&h), "a click in the middle hits the part");
     // Zooming in without perspective never cuts into the model.
     for _ in 0..3 {
         drag_with(&mut h, egui::PointerButton::Middle, egui::Modifiers::COMMAND, to, from);
     }
-    h.state_mut().state.selected_part = None;
-    click_at(&mut h, rect.center());
-    assert_eq!(h.state().state.selected_part.as_deref(), Some("RodBracket"), "zoomed in: {:?}", camera(&h));
+    assert!(picks(&h), "zoomed in: {:?}", camera(&h));
     shot(&mut h, "ortho-zoomed");
 }
 

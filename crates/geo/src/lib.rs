@@ -429,6 +429,15 @@ impl PythonWorker {
         self.wait_for(id)
     }
 
+    /// What the user pointed at, without waiting: `kind` is "vertex", "edge" or "face"
+    /// with `index`, or "face_at" with a `point` on the surface (assembly mm). The answer
+    /// arrives as `GeoEvent::Info` with describe()'s facts and the index.
+    pub fn request_reference(&mut self, mesh: &str, kind: &str, index: Option<usize>, point: Option<[f32; 3]>) -> Result<u64> {
+        let id = self.next_id;
+        self.send(serde_json::json!({ "cmd": "reference", "mesh": mesh, "kind": kind, "index": index, "point": point }))?;
+        Ok(id)
+    }
+
     /// List the bodies in a STEP file, without waiting. The answer arrives as
     /// `GeoEvent::Info` with `{"bodies": [{"name", "solids"}]}`, in file order.
     pub fn request_step_contents(&mut self, step: &Path) -> Result<u64> {

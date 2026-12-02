@@ -1406,6 +1406,30 @@ fn drag_with(h: &mut Harness<'static, App>, button: egui::PointerButton, keys: e
 }
 
 #[test]
+fn alt_click_puts_a_face_in_the_chat() {
+    let _one = one_at_a_time();
+    let project = example_project("reference");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let rect = h.state().state.viewport.camera().4.expect("drawn");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.step();
+    let pos = rect.center();
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::ALT });
+        h.step();
+    }
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    wait_until(&mut h, "the reference", |app| app.state.chat.input_text().contains("@RodBracket."));
+    let input = h.state().state.chat.input_text().to_owned();
+    assert!(input.starts_with("@RodBracket.face") && input.ends_with(' '), "{input:?}");
+    let note = h.state().state.chat.mention_note().expect("a note for the model");
+    assert!(note.contains("of part 'RodBracket'") && note.contains("\"area\""), "{note}");
+}
+
+#[test]
 fn the_camera_moves_like_blender() {
     let _one = one_at_a_time();
     let project = example_project("camera");

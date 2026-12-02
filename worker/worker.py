@@ -517,6 +517,37 @@ def face_info(face, index=None):
     return info
 
 
+def face_at(shape, point):
+    """The face nearest a point picked on the mesh, and its index in shape.faces()."""
+    p = build123d.Vertex(*point)
+    faces = shape.faces()
+    # Only faces whose box nearly holds the point; measuring every face of a threaded
+    # part to a point would take far longer.
+    near = []
+    for i, f in enumerate(faces):
+        bb = f.bounding_box()
+        if all(getattr(bb.min, a) - 0.2 <= point[k] <= getattr(bb.max, a) + 0.2 for k, a in enumerate("XYZ")):
+            near.append(i)
+    index = min(near or range(len(faces)), key=lambda i: faces[i].distance_to(p))
+    return faces[index], index
+
+
+def reference(req):
+    """What the user pointed at in the viewer, for the chat: a face, edge or corner by
+    its index (the numbering inspect_part and measure use), with its facts."""
+    shape = cached_shape(req["mesh"])
+    kind = req["kind"]
+    if kind == "face_at":
+        item, index = face_at(shape, req["point"])
+    else:
+        items = {"edge": shape.edges, "vertex": shape.vertices, "face": shape.faces}[kind]()
+        index = int(req["index"])
+        item = items[index]
+    info = describe(item)
+    info["index"] = index
+    send({"id": req["id"], "event": "info", "data": info})
+
+
 def measure(req):
     a = entity(req["a"])
     result = {"a": describe(a)}
@@ -763,6 +794,8 @@ def main():
                 send({"id": req["id"], "event": "info", "data": print_check.check(shape, min_wall, up)})
             elif req.get("cmd") == "nearby":
                 nearby(req)
+            elif req.get("cmd") == "reference":
+                reference(req)
             elif req.get("cmd") == "step_contents":
                 step_contents(req)
             elif req.get("cmd") == "split_step":

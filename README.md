@@ -91,6 +91,7 @@ New projects go in `Documents\InterCraft Projects` unless you pick another folde
 | Zoom | Scroll, or Ctrl + middle or left drag |
 | No perspective (orthographic) | O, numpad 5, or the Ortho button |
 | Look from the front, right or top | Numpad 1, 3 or 7 (Ctrl for the back, left or bottom) |
+| Point the chat at a face, edge or corner | Alt + click (hold Alt to see what it will pick) |
 | Fit to view | Double click, or F |
 | Measure | M, or the Measure button (Esc clears) |
 | Show or hide edges | E |
@@ -219,7 +220,7 @@ The Claude Code session is locked down: no built-in tools (no shell or file edit
 > [!note]
 > Anthropic does not allow third-party apps to offer claude.ai login or to route requests through someone else's subscription. Here each person runs their own Claude Code with their own sign-in, which the docs allow, but check Anthropic's current terms before publishing InterCraft.
 
-Each message also tells the model which part you have selected, so "make the bore bigger" refers to the part you are looking at. To name another part, type `@` and a few letters: a list of matching parts and groups opens above the box (arrow keys to move, Enter or Tab to pick, Esc to close). Each part you mention goes to the model with its group, size and position, so it doesn't have to look it up.
+Each message also tells the model which part you have selected, so "make the bore bigger" refers to the part you are looking at. To name another part, type `@` and a few letters: a list of matching parts and groups opens above the box (arrow keys to move, Enter or Tab to pick, Esc to close). Each part you mention goes to the model with its group, size and position, so it doesn't have to look it up. To point at something smaller, Alt + click a face, edge or corner in the 3D view: a reference such as `@RodBracket.face12` goes into the message, and the model gets that face's type, position, direction and size, numbered the way `inspect_part` and `measure` number them. "Put an M4 hole here @RodBracket.face12" needs no coordinates.
 
 While a reply runs, the line under the box says what the model is doing ("Thinking… 12 s", "Running add_feature… 3 s"), and its thinking shows in the chat as grey notes. On the Claude Code route InterCraft asks Claude Code for thinking summaries, which it doesn't send otherwise.
 

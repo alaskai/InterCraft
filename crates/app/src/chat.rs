@@ -1012,6 +1012,8 @@ part = Box(60, 40, 5)
         });
 
         let mut answered = false;
+        // A suggested next step the user clicked.
+        let mut next = None;
         let explain = self.settings.explain;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1035,7 +1037,7 @@ part = Box(60, 40, 5)
                     // Each message gets its own id scope: Markdown tables are grids with a
                     // fixed id, and two in one scope clash (egui draws red boxes over them).
                     ui.push_id(i, |ui| {
-                        answered |= message_ui(ui, message, &mut self.markdown, open == Some(i), explain);
+                        answered |= message_ui(ui, message, &mut self.markdown, open == Some(i), explain, &mut next);
                     });
                     ui.add_space(6.0);
                 }
@@ -1046,6 +1048,8 @@ part = Box(60, 40, 5)
             if let Some(reply) = self.answers_ready() {
                 self.send_text(reply, context);
             }
+        } else if let Some(step) = next {
+            self.send_text(step, context);
         }
     }
 
@@ -1386,6 +1390,7 @@ fn message_ui(
     markdown: &mut egui_commonmark::CommonMarkCache,
     open: bool,
     explain: Explain,
+    next: &mut Option<String>,
 ) -> bool {
     let mut answered = false;
     match message {
@@ -1408,10 +1413,22 @@ fn message_ui(
             if !model.is_empty() {
                 ui.weak(model.as_str());
             }
+            let last_text = items.iter().rposition(|i| matches!(i, Item::Text(_)));
             for (j, item) in items.iter_mut().enumerate() {
                 match item {
                     Item::Text(text) => {
-                        ui.push_id(j, |ui| egui_commonmark::CommonMarkViewer::new().show(ui, markdown, text.trim()));
+                        let (body, steps) = next_steps(text);
+                        ui.push_id(j, |ui| egui_commonmark::CommonMarkViewer::new().show(ui, markdown, body.trim()));
+                        // The reply's suggested next steps, as buttons on the newest reply only.
+                        if open && last_text == Some(j) && !steps.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for step in steps {
+                                    if ui.button(step).on_hover_text("Send this").clicked() {
+                                        *next = Some(step.to_owned());
+                                    }
+                                }
+                            });
+                        }
                     }
                     Item::Note(text) => {
                         ui.label(egui::RichText::new(text.trim()).italics().weak());
@@ -1429,6 +1446,23 @@ fn message_ui(
         }
     }
     answered
+}
+
+/// A reply's closing "Next: a | b | c" line, split off: the text without it, and the
+/// steps. Bold markers around "Next:" are allowed, since models add them.
+fn next_steps(text: &str) -> (&str, Vec<&str>) {
+    let trimmed = text.trim_end();
+    let start = trimmed.rfind('\n').map_or(0, |i| i + 1);
+    let last = trimmed[start..].trim().trim_start_matches('*');
+    let Some(rest) = last.strip_prefix("Next:") else { return (text, Vec::new()) };
+    let steps = rest
+        .trim_start_matches('*')
+        .split('|')
+        .map(|s| s.trim().trim_matches('*').trim())
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect();
+    (&trimmed[..start], steps)
 }
 
 /// An ask_user call that passed validation (a rejected one shows as a normal tool row).
@@ -1689,5 +1723,23 @@ fn run_worker(
                 openai.update_settings(config.openai);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod next_step_tests {
+    use super::next_steps;
+
+    #[test]
+    fn a_closing_next_line_becomes_buttons() {
+        let (body, steps) = next_steps("Done. The plate is 60 mm wide.\n\nNext: Add M4 holes | Round the corners | Run print check\n");
+        assert_eq!(body, "Done. The plate is 60 mm wide.\n\n");
+        assert_eq!(steps, ["Add M4 holes", "Round the corners", "Run print check"]);
+        let (_, steps) = next_steps("Done.\n**Next:** Add a lid | Check the fit");
+        assert_eq!(steps, ["Add a lid", "Check the fit"]);
+        // Only the last line counts, and at most three.
+        let (body, steps) = next_steps("Next: in the middle\nmore text");
+        assert_eq!((body, steps.len()), ("Next: in the middle\nmore text", 0));
+        assert_eq!(next_steps("Next: a | b | c | d").1.len(), 3);
     }
 }

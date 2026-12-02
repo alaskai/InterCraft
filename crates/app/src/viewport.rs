@@ -428,6 +428,8 @@ pub struct ViewportInput {
     pub rect: egui::Rect,
     pub clicked: Option<egui::Pos2>,
     pub hover: Option<egui::Pos2>,
+    /// A right click without a drag (a right drag pans).
+    pub context: Option<egui::Pos2>,
 }
 
 pub struct Viewport {
@@ -912,7 +914,7 @@ impl Viewport {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> ViewportInput {
         // Not focusable: the viewport takes mouse input only, so egui draws no focus ring.
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::CLICK | egui::Sense::DRAG);
-        let mut input = ViewportInput { rect, clicked: None, hover: None };
+        let mut input = ViewportInput { rect, clicked: None, hover: None, context: None };
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return input;
         }
@@ -940,6 +942,9 @@ impl Viewport {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             self.distance = (self.distance * (-scroll * 0.002).exp()).clamp(0.5, 100_000.0);
             input.hover = response.hover_pos();
+        }
+        if response.secondary_clicked() {
+            input.context = response.interact_pointer_pos();
         }
         if response.double_clicked() {
             self.fit();

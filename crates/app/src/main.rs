@@ -103,6 +103,17 @@ struct Entry {
     pose: Option<Pose>,
 }
 
+/// A pin note being written (no index) or changed.
+struct PinEdit {
+    index: Option<usize>,
+    part: String,
+    /// In the part's own frame.
+    at: [f64; 3],
+    note: String,
+    /// Where on screen to show the editor.
+    screen: egui::Pos2,
+}
+
 struct State {
     project_dir: PathBuf,
     project: Option<LoadedProject>,
@@ -144,6 +155,13 @@ struct State {
     /// Changes made outside the app (by the model, or by hand) not yet kept or undone:
     /// the history entry from before them, if there was one.
     review: Option<Option<u64>>,
+    /// The user's notes stuck on the model (pins.json).
+    pins: Vec<intercraft_core::pins::Pin>,
+    /// The right-click menu: where it opened, what was under the pointer, and whether
+    /// it opened this frame (so the click that opened it doesn't close it).
+    menu: Option<(egui::Pos2, Option<viewport::Hit>, bool)>,
+    /// A pin being written or edited.
+    pin_edit: Option<PinEdit>,
     hidden: HashSet<String>,
     /// Undo history of the open project, refreshed on every reload.
     history: HistoryInfo,
@@ -223,6 +241,9 @@ impl App {
             own_edit: false,
             reference: None,
             review: None,
+            pins: Vec::new(),
+            menu: None,
+            pin_edit: None,
             hidden: HashSet::new(),
             history: HistoryInfo::default(),
             param_drag: None,
@@ -370,6 +391,8 @@ impl State {
         self.poses.clear();
         self.mesh_pose.clear();
         self.end_review();
+        self.menu = None;
+        self.pin_edit = None;
         // Nothing from the old project may stay on screen: its checks, overlays,
         // section, picks, caption or half-made edits.
         self.motion = motion::Motion::default();
@@ -887,6 +910,12 @@ impl State {
         self.motion_panel(ui, rect, print, fit);
         self.caption_ui(ui, rect);
         self.review_panel(ui, rect);
+        self.pins_ui(ui, rect);
+        if let Some(pos) = input.context {
+            self.menu = Some((pos, self.viewport.pick(pos), true));
+            self.pin_edit = None;
+        }
+        self.viewport_menu(ui);
 
         // Alt + click points the chat at a face, edge or corner; Alt alone shows which.
         if !self.measure.active && ui.input(|i| i.modifiers.alt) {
@@ -906,17 +935,8 @@ impl State {
         if input.hover.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if let Some(pos) = input.clicked {
-            if let Some(hit) = self.viewport.pick(pos) {
-                if let Some(key) = self.shown.get(&hit.part).and_then(|p| Mesh::key_of(p)) {
-                    let (a, b) = self.measure.click(hit, key);
-                    match self.worker.as_mut().map(|w| w.request_measure(a, b)) {
-                        Some(Ok(id)) => self.measure.sent(id),
-                        Some(Err(e)) => self.worker_status = format!("Measure failed: {e:#}"),
-                        None => self.worker_status = "Measuring needs the geometry worker, which isn't running.".to_owned(),
-                    }
-                }
-            }
+        if let Some(hit) = input.clicked.and_then(|pos| self.viewport.pick(pos)) {
+            self.measure_hit(hit);
         }
 
         let painter = ui.painter_at(rect);
@@ -1461,6 +1481,7 @@ impl State {
                     self.outside_caption.finish();
                 }
                 self.history = history;
+                self.pins = intercraft_core::pins::load(&loaded.dir);
                 self.project = Some(loaded);
                 // Picks point at shapes that are about to change.
                 self.measure.clear();
@@ -1708,6 +1729,167 @@ impl State {
     }
 
     /// Work out which mesh each part should show and upload any that changed.
+    /// Add a picked point to the measurement.
+    fn measure_hit(&mut self, hit: viewport::Hit) {
+        let Some(key) = self.shown.get(&hit.part).and_then(|p| Mesh::key_of(p)) else { return };
+        let (a, b) = self.measure.click(hit, key);
+        match self.worker.as_mut().map(|w| w.request_measure(a, b)) {
+            Some(Ok(id)) => self.measure.sent(id),
+            Some(Err(e)) => self.worker_status = format!("Measure failed: {e:#}"),
+            None => self.worker_status = "Measuring needs the geometry worker, which isn't running.".to_owned(),
+        }
+    }
+
+    /// The right-click menu over the 3D view: what you can do with the part under the
+    /// pointer, or with the view when there is none.
+    fn viewport_menu(&mut self, ui: &mut egui::Ui) {
+        let Some((pos, hit, opened)) = self.menu.clone() else { return };
+        if let Some(menu) = self.menu.as_mut() {
+            menu.2 = false;
+        }
+        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let area = egui::Area::new(egui::Id::new("viewport_menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                ui.set_min_width(170.0);
+                let mut item = |ui: &mut egui::Ui, text: &str| {
+                    let clicked = ui.add(egui::Button::new(text).frame(false)).clicked();
+                    close |= clicked;
+                    clicked
+                };
+                match &hit {
+                    Some(hit) => {
+                        let part = hit.part.clone();
+                        ui.weak(&part);
+                        if item(ui, "Select") {
+                            self.selected_part = Some(part.clone());
+                            self.selected_step = None;
+                        }
+                        if item(ui, "Ask about this") {
+                            self.request_reference(hit.clone());
+                        }
+                        if item(ui, "Add a pin here") {
+                            if let Some(at) = self.part_local(&part, hit.pos) {
+                                self.pin_edit = Some(PinEdit { index: None, part: part.clone(), at, note: String::new(), screen: pos });
+                            }
+                        }
+                        if item(ui, "Measure from here") {
+                            if !self.measure.active {
+                                self.measure.toggle();
+                            }
+                            self.measure_hit(hit.clone());
+                        }
+                        if item(ui, "Hide") {
+                            self.set_visible(&part, false);
+                        }
+                        if item(ui, "Show only this") {
+                            self.isolate(std::slice::from_ref(&part));
+                        }
+                    }
+                    None => {
+                        if item(ui, "Fit view") {
+                            self.viewport.fit();
+                        }
+                        let ortho = if self.viewport.ortho { "Perspective view" } else { "Orthographic view" };
+                        if item(ui, ortho) {
+                            self.viewport.ortho = !self.viewport.ortho;
+                        }
+                        if !self.hidden.is_empty() && item(ui, "Show all") {
+                            self.show_all();
+                        }
+                    }
+                }
+            });
+        });
+        // A click anywhere else closes it, but not the click that opened it.
+        let inside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| area.response.rect.contains(p));
+        let elsewhere = ui.input(|i| i.pointer.any_pressed()) && !inside && !opened;
+        if close || elsewhere {
+            self.menu = None;
+        }
+    }
+
+    /// A point in the assembly, in a part's own frame, so a pin moves with its part.
+    fn part_local(&self, part: &str, at: [f32; 3]) -> Option<[f64; 3]> {
+        let project = &self.project.as_ref()?.project;
+        let part = project.parts.iter().find(|p| p.name == part)?;
+        Some(project.shown_pose(part).inverse().apply(at.map(f64::from)))
+    }
+
+    /// Pins drawn over the model, with their notes on hover. Click one to edit it.
+    fn pins_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let Some(loaded) = &self.project else { return };
+        let mut clicked = None;
+        for (i, pin) in self.pins.iter().enumerate() {
+            if self.hidden.contains(&pin.part) {
+                continue;
+            }
+            let Some(at) = pin.shown_at(&loaded.project) else { continue };
+            let Some(screen) = self.viewport.project(at.map(|v| v as f32)) else { continue };
+            if !rect.contains(screen) {
+                continue;
+            }
+            let dot = egui::Rect::from_center_size(screen, egui::vec2(18.0, 18.0));
+            let response = ui.interact(dot, ui.id().with(("pin", i)), egui::Sense::click());
+            let painter = ui.painter_at(rect);
+            let fill = if response.hovered() { egui::Color32::from_rgb(255, 190, 70) } else { egui::Color32::from_rgb(240, 160, 40) };
+            painter.circle(screen, 9.0, fill, egui::Stroke::new(1.5, egui::Color32::from_black_alpha(200)));
+            painter.text(screen, egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::proportional(11.0), egui::Color32::BLACK);
+            if response.clicked() {
+                clicked = Some((i, screen));
+            }
+            response.on_hover_text(format!("{} (on {}). Click to edit.", pin.note, pin.part));
+        }
+        if let Some((i, screen)) = clicked {
+            let pin = &self.pins[i];
+            self.pin_edit = Some(PinEdit { index: Some(i), part: pin.part.clone(), at: pin.at, note: pin.note.clone(), screen });
+        }
+        self.pin_editor(ui);
+    }
+
+    /// The small window for writing or changing a pin's note.
+    fn pin_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(edit) = self.pin_edit.as_mut() else { return };
+        let (mut save, mut delete, mut cancel) = (false, false, false);
+        egui::Area::new(egui::Id::new("pin_editor")).order(egui::Order::Foreground).fixed_pos(edit.screen + egui::vec2(12.0, 12.0)).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(260.0);
+                ui.weak(format!("Pin on {}. You and the model both see it.", edit.part));
+                let field = ui.add(
+                    egui::TextEdit::multiline(&mut edit.note)
+                        .hint_text("For example: needs room for the cable here")
+                        .desired_rows(2)
+                        .char_limit(intercraft_core::pins::MAX_NOTE_CHARS),
+                );
+                field.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Pin note"));
+                ui.horizontal(|ui| {
+                    save = ui.add_enabled(!edit.note.trim().is_empty(), egui::Button::new("Save")).clicked();
+                    if edit.index.is_some() {
+                        delete = ui.button("Delete").clicked();
+                    }
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        });
+        if !(save || delete || cancel) {
+            return;
+        }
+        let Some(edit) = self.pin_edit.take() else { return };
+        let mut pins = self.pins.clone();
+        let pin = intercraft_core::pins::Pin { part: edit.part, at: edit.at, note: edit.note.trim().to_owned() };
+        match (save, edit.index) {
+            (true, Some(i)) => pins[i] = pin,
+            (true, None) => pins.push(pin),
+            (false, Some(i)) if delete => {
+                pins.remove(i);
+            }
+            _ => return,
+        }
+        match intercraft_core::pins::save(&self.project_dir, &pins) {
+            Ok(()) => self.pins = pins,
+            Err(e) => self.worker_status = format!("Couldn't save the pin: {e:#}"),
+        }
+    }
+
     /// What changed since the review started, with the old outlines: keep it or undo it all.
     fn review_panel(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let Some(from) = self.review else { return };

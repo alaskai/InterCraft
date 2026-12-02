@@ -795,6 +795,13 @@ impl Viewport {
         self.ghosts.insert(name.to_owned(), ghost);
     }
 
+    /// The middle of a shown part's box, in assembly mm.
+    pub fn part_centre(&self, name: &str) -> Option<[f32; 3]> {
+        let mesh = self.meshes.get(name).filter(|m| m.visible)?;
+        let (lo, hi) = mesh.shown_bounds();
+        Some(((lo + hi) * 0.5).to_array())
+    }
+
     /// End a review: forget the old outlines and stop keeping new ones.
     pub fn clear_ghosts(&mut self) {
         self.ghosts.clear();

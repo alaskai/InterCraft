@@ -141,6 +141,9 @@ struct State {
     own_edit: bool,
     /// An Alt-click on the model waiting for the worker to say what was hit: (request, part).
     reference: Option<(u64, String)>,
+    /// Changes made outside the app (by the model, or by hand) not yet kept or undone:
+    /// the history entry from before them, if there was one.
+    review: Option<Option<u64>>,
     hidden: HashSet<String>,
     /// Undo history of the open project, refreshed on every reload.
     history: HistoryInfo,
@@ -219,6 +222,7 @@ impl App {
             toolbar: egui::Rect::NOTHING,
             own_edit: false,
             reference: None,
+            review: None,
             hidden: HashSet::new(),
             history: HistoryInfo::default(),
             param_drag: None,
@@ -365,6 +369,7 @@ impl State {
         self.shown.clear();
         self.poses.clear();
         self.mesh_pose.clear();
+        self.end_review();
         // Nothing from the old project may stay on screen: its checks, overlays,
         // section, picks, caption or half-made edits.
         self.motion = motion::Motion::default();
@@ -881,6 +886,7 @@ impl State {
         let print = self.print_panel(ui, rect);
         self.motion_panel(ui, rect, print, fit);
         self.caption_ui(ui, rect);
+        self.review_panel(ui, rect);
 
         // Alt + click points the chat at a face, edge or corner; Alt alone shows which.
         if !self.measure.active && ui.input(|i| i.modifiers.alt) {
@@ -1444,6 +1450,12 @@ impl State {
                 // Not on the first load, and not for history that was already there.
                 let reloading = self.project.is_some();
                 let fresh = reloading && !self.own_edit && newest.is_some_and(|e| self.history.head.is_none_or(|old| e.number > old));
+                // The first change from outside starts a review: old outlines are kept
+                // until the user keeps the changes or undoes them.
+                if fresh && self.review.is_none() {
+                    self.review = Some(self.history.head);
+                    self.viewport.ghosting = true;
+                }
                 if let (true, false, Some(entry)) = (fresh, self.chat.busy(), newest) {
                     self.outside_caption.set(entry.label.clone());
                     self.outside_caption.finish();
@@ -1696,6 +1708,44 @@ impl State {
     }
 
     /// Work out which mesh each part should show and upload any that changed.
+    /// What changed since the review started, with the old outlines: keep it or undo it all.
+    fn review_panel(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let Some(from) = self.review else { return };
+        let changed = self.viewport.ghost_count();
+        if changed == 0 {
+            return;
+        }
+        let panel = egui::Rect::from_min_size(egui::pos2(rect.left() + 8.0, rect.bottom() - 118.0), egui::vec2(300.0, 70.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                let parts = if changed == 1 { "1 part".to_owned() } else { format!("{changed} parts") };
+                ui.label(format!("{parts} changed. The orange outline shows how they were."));
+                ui.horizontal(|ui| {
+                    if ui.button("Keep").on_hover_text("Keep the changes and clear the outline").clicked() {
+                        self.end_review();
+                    }
+                    let can_undo = from.is_some() && !self.chat.busy();
+                    let tip = if self.chat.busy() { "Wait for the reply to finish" } else { "Go back to before these changes" };
+                    if ui.add_enabled(can_undo, egui::Button::new("Undo all")).on_hover_text(tip).clicked() {
+                        self.end_review();
+                        if let Some(number) = from {
+                            self.go_to(number);
+                        }
+                    }
+                    let shown = self.viewport.show_ghosts;
+                    if ui.button(if shown { "Hide outline" } else { "Show outline" }).clicked() {
+                        self.viewport.show_ghosts = !shown;
+                    }
+                });
+            });
+        });
+    }
+
+    fn end_review(&mut self) {
+        self.review = None;
+        self.viewport.clear_ghosts();
+    }
+
     /// Ask the worker what an Alt-click hit, for a reference in the chat.
     fn request_reference(&mut self, hit: viewport::Hit) {
         let Some(key) = self.shown.get(&hit.part).and_then(|p| Mesh::key_of(p)) else { return };

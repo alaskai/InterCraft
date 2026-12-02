@@ -17,6 +17,8 @@ const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 const SAMPLES: u32 = 4;
 const EDGE_COLOR: [f32; 3] = [0.05, 0.06, 0.08];
+/// The outline of a part as it was before the model changed it.
+const GHOST_COLOR: [f32; 3] = [1.0, 0.62, 0.12];
 
 /// How close (in points) the cursor must be to snap to a corner or an edge.
 const CORNER_SNAP: f32 = 9.0;
@@ -167,6 +169,15 @@ impl Section {
         let (normal, w) = self.plane();
         p.dot(normal) > w
     }
+}
+
+/// A part's edges as they were before a change, drawn over the model for review.
+struct Ghost {
+    edges: wgpu::Buffer,
+    count: u32,
+    /// Where the old mesh was shown. Keeps its buffer alive too.
+    _motion_buffer: wgpu::Buffer,
+    motion_bind: wgpu::BindGroup,
 }
 
 struct GpuMesh {
@@ -333,6 +344,8 @@ struct Scene<'a> {
     overlays: bool,
     /// No perspective, like a drawing: sizes and positions keep their true proportions.
     flat: bool,
+    /// Draw the outlines of parts as they were before the latest changes.
+    ghosts: bool,
 }
 
 /// A snapshot's pixels (RGBA, SHOT_SIZE square) and, when asked for, each part's
@@ -424,6 +437,7 @@ pub struct Viewport {
     mark_pipeline: wgpu::RenderPipeline,
     cap_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    ghost_pipeline: wgpu::RenderPipeline,
     /// Clash volumes from a fit check, drawn in red through everything else.
     overlays: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
     globals: wgpu::Buffer,
@@ -437,6 +451,10 @@ pub struct Viewport {
     pub show_edges: bool,
     /// Draw without perspective, like a technical drawing (Blender's numpad 5).
     pub ortho: bool,
+    /// Keep each part's outline from before it changes, until the review ends.
+    pub ghosting: bool,
+    pub show_ghosts: bool,
+    ghosts: BTreeMap<String, Ghost>,
     pub section: Option<Section>,
     /// Leave out the clash volumes, which only fit the parts where they were checked.
     pub hide_overlays: bool,
@@ -613,6 +631,12 @@ impl Viewport {
         });
 
         // Drawn last and never hidden, so a clash deep inside two parts still shows.
+        // Old outlines show through everything, so a change hidden inside a part is seen.
+        let ghost_pipeline = make(Kind {
+            depth_write: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            ..plain("intercraft ghosts", wgpu::PrimitiveTopology::LineList, "fs_line", Default::default())
+        });
         let overlay_pipeline = make(Kind {
             depth_write: false,
             depth_compare: wgpu::CompareFunction::Always,
@@ -641,6 +665,7 @@ impl Viewport {
             mark_pipeline,
             cap_pipeline,
             overlay_pipeline,
+            ghost_pipeline,
             overlays: Vec::new(),
             globals,
             bind_group,
@@ -649,6 +674,9 @@ impl Viewport {
             meshes: BTreeMap::new(),
             show_edges: true,
             ortho: false,
+            ghosting: false,
+            show_ghosts: true,
+            ghosts: BTreeMap::new(),
             section: None,
             hide_overlays: false,
             frame: None,
@@ -718,7 +746,7 @@ impl Viewport {
         };
         let edge_vertex_count = if edges.is_some() { edge_vertices.len() as u32 } else { 0 };
         let Some((motion_buffer, motion_bind)) = motion_binding(device, queue, &self.motion_layout, Mat4::IDENTITY) else { return false };
-        self.meshes.insert(
+        let old = self.meshes.insert(
             name.to_owned(),
             GpuMesh {
                 vertices: vertex_buffer,
@@ -735,10 +763,45 @@ impl Viewport {
                 motion_bind,
             },
         );
+        if let Some(old) = old {
+            self.keep_ghost(name, old);
+        }
         if first {
             self.fit();
         }
         true
+    }
+
+    /// While reviewing, remember the first outline each part had: how it was before.
+    fn keep_ghost(&mut self, name: &str, old: GpuMesh) {
+        if !self.ghosting || self.ghosts.contains_key(name) || !old.visible {
+            return;
+        }
+        let lines: Vec<Vertex> = old
+            .cpu
+            .edges
+            .iter()
+            .flat_map(|line| line.windows(2))
+            .flat_map(|pair| pair.iter().map(|&pos| Vertex { pos, normal: [0.0; 3], color: GHOST_COLOR }))
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let (device, queue) = (&self.rs.device, &self.rs.queue);
+        let Some(edges) = upload(device, queue, "ghost", bytemuck::cast_slice(&lines), wgpu::BufferUsages::VERTEX) else { return };
+        let ghost = Ghost { edges, count: lines.len() as u32, _motion_buffer: old.motion_buffer, motion_bind: old.motion_bind };
+        self.ghosts.insert(name.to_owned(), ghost);
+    }
+
+    /// End a review: forget the old outlines and stop keeping new ones.
+    pub fn clear_ghosts(&mut self) {
+        self.ghosts.clear();
+        self.ghosting = false;
+    }
+
+    /// How many parts have an old outline showing.
+    pub fn ghost_count(&self) -> usize {
+        self.ghosts.len()
     }
 
     /// Replace the clash volumes shown in red.
@@ -763,7 +826,13 @@ impl Viewport {
     }
 
     pub fn retain_meshes(&mut self, keep: impl Fn(&str) -> bool) {
-        self.meshes.retain(|name, _| keep(name));
+        let gone: Vec<String> = self.meshes.keys().filter(|n| !keep(n)).cloned().collect();
+        for name in gone {
+            // A part the model deleted stays as an outline while reviewing.
+            if let Some(old) = self.meshes.remove(&name) {
+                self.keep_ghost(&name, old);
+            }
+        }
     }
 
     /// Show a part moved from where its mesh was built, without rebuilding it.
@@ -928,6 +997,7 @@ impl Viewport {
             show: Show::Visible,
             overlays: !self.hide_overlays,
             flat: self.ortho,
+            ghosts: self.show_ghosts,
         };
         let view_proj = self.draw(targets, &scene);
         self.frame = Some(Frame { view_proj, inverse: view_proj.inverse(), rect });
@@ -964,6 +1034,7 @@ impl Viewport {
                 show,
                 overlays: false,
                 flat: shot.flat,
+                ghosts: false,
             },
             None => Scene {
                 target: self.target,
@@ -976,6 +1047,7 @@ impl Viewport {
                 show,
                 overlays: true,
                 flat: false,
+                ghosts: false,
             },
         };
 
@@ -1152,6 +1224,14 @@ impl Viewport {
                         pass.set_vertex_buffer(0, edges.slice(..));
                         pass.draw(0..mesh.edge_vertex_count, 0..1);
                     }
+                }
+            }
+            if scene.ghosts && !self.ghosts.is_empty() {
+                pass.set_pipeline(&self.ghost_pipeline);
+                for ghost in self.ghosts.values() {
+                    pass.set_bind_group(1, &ghost.motion_bind, &[]);
+                    pass.set_vertex_buffer(0, ghost.edges.slice(..));
+                    pass.draw(0..ghost.count, 0..1);
                 }
             }
             if scene.overlays {

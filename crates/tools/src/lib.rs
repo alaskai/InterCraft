@@ -42,6 +42,8 @@ Working method:
 - Use standard design terms where they fit (fillet, chamfer, boss, rib, counterbore, countersink, clearance hole, press fit, wall thickness, overhang). The app explains them to the user when they appear in a label or why.
 - A feature's `why` is one plain sentence on the design reason (what it does for the part, or the rule behind a number), for someone new to CAD, e.g. "Sized at 8.2 mm so the 8 mm rod slides in with a little clearance." `labels` gives the params plain names (e.g. {"bore_d": "Bore diameter"}). Both show on the timeline. The user's explanation level says when to write them; if it doesn't, write them once a part is settled rather than on every attempt.
 - State which values you measured from a report and which you assumed.
+- Pins (in get_project) are notes the user stuck on the model, with where they sit in the assembly. Treat them like the brief: requirements and reminders from the user.
+- End a finished reply with one line `Next: <step> | <step> | <step>`: up to three short things the user might ask for next, a few words each, worded as the user would say them ("Add M4 mounting holes"). The chat shows them as buttons. Leave the line out when you are asking questions.
 
 Imported parts and measuring:
 - A part can start from an imported STEP file (its first step is "import"). In the first feature after it, `part` is that imported shape, so cuts, holes and fillets work on it like any other.
@@ -755,6 +757,17 @@ impl ToolHost {
                     "brief": project.brief,
                     "joints": project.project.joints,
                 });
+                // The user's notes on the model, where they are now in the assembly.
+                let pins: Vec<Value> = intercraft_core::pins::load(&project.dir)
+                    .iter()
+                    .filter_map(|pin| {
+                        let at = pin.shown_at(&project.project)?.map(|v| (v * 100.0).round() / 100.0);
+                        Some(json!({ "part": pin.part, "at": at, "note": pin.note }))
+                    })
+                    .collect();
+                if !pins.is_empty() {
+                    result["pins"] = json!(pins);
+                }
                 if all.len() <= FULL_PROJECT_PARTS {
                     // Small enough to give everything in one go.
                     let mut parts = Vec::new();

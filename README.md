@@ -86,9 +86,11 @@ New projects go in `Documents\InterCraft Projects` unless you pick another folde
 
 | Action | Input |
 |---|---|
-| Orbit | Left drag |
-| Pan | Right or middle drag |
-| Zoom | Scroll |
+| Orbit | Middle drag, or left drag |
+| Pan | Shift + middle or left drag, or right drag |
+| Zoom | Scroll, or Ctrl + middle or left drag |
+| No perspective (orthographic) | O, numpad 5, or the Ortho button |
+| Look from the front, right or top | Numpad 1, 3 or 7 (Ctrl for the back, left or bottom) |
 | Fit to view | Double click, or F |
 | Measure | M, or the Measure button (Esc clears) |
 | Show or hide edges | E |
@@ -217,7 +219,11 @@ The Claude Code session is locked down: no built-in tools (no shell or file edit
 > [!note]
 > Anthropic does not allow third-party apps to offer claude.ai login or to route requests through someone else's subscription. Here each person runs their own Claude Code with their own sign-in, which the docs allow, but check Anthropic's current terms before publishing InterCraft.
 
-Each message also tells the model which part you have selected, so "make the bore bigger" refers to the part you are looking at.
+Each message also tells the model which part you have selected, so "make the bore bigger" refers to the part you are looking at. To name another part, type `@` and a few letters: a list of matching parts and groups opens above the box (arrow keys to move, Enter or Tab to pick, Esc to close). Each part you mention goes to the model with its group, size and position, so it doesn't have to look it up.
+
+While a reply runs, the line under the box says what the model is doing ("Thinking… 12 s", "Running add_feature… 3 s"), and its thinking shows in the chat as grey notes. On the Claude Code route InterCraft asks Claude Code for thinking summaries, which it doesn't send otherwise.
+
+To keep token use down, the model is told to ask questions only when a request is too vague to start, to update the brief at milestones rather than after every change, and to read the whole project once per conversation. When it writes the "why" for each step depends on your explanation level: as it goes for Beginner, once a part is settled for Standard, and not at all for Expert. Effort (in Settings) is the other big lever, since thinking at high effort costs more than any of these.
 
 The chat is saved with the project, in `.intercraft/chat.json`, after every reply. Close the project or the app and the conversation is there when you open it again, and the model carries on with its context:
 

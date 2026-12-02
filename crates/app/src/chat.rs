@@ -1030,10 +1030,12 @@ part = Box(60, 40, 5)
             let picked = self.mention_keys(ui, input_id, focused);
             let enter = focused
                 && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            // A label that stays when the hint goes, once something is typed.
+            ui.weak("Message. Enter sends, Shift+Enter for a new line, @ names a part.");
             let input = ui.add(
                 egui::TextEdit::multiline(&mut self.input)
                     .id(input_id)
-                    .hint_text("Describe a part or a change. Type @ to name a part. Enter sends, Shift+Enter for a new line.")
+                    .hint_text("Describe a part or a change")
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
                     .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
@@ -1634,7 +1636,7 @@ fn question_ui(ui: &mut egui::Ui, call: &mut ToolCall, open: bool) -> bool {
 }
 
 fn tool_ui(ui: &mut egui::Ui, call: &ToolCall, explain: Explain) {
-    let green = egui::Color32::from_rgb(70, 170, 90);
+    let green = crate::settings::good_color(ui.visuals());
     let (color, outcome) = match &call.result {
         None => (ui.visuals().weak_text_color(), "running".to_owned()),
         Some((false, output)) => (ui.visuals().error_fg_color, first_line(output)),

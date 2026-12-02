@@ -74,6 +74,17 @@ fn check_project_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// True the first time it is asked about `id` since that was last forgotten. Used to
+/// focus a field once as its window opens: asking for focus every frame would keep the
+/// keyboard from ever reaching the buttons.
+pub(crate) fn first_time(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data_mut(|d| {
+        let first = d.get_temp::<bool>(id).is_none();
+        d.insert_temp(id, true);
+        first
+    })
+}
+
 impl App {
     pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) {
         let pressed = |key| {
@@ -405,7 +416,11 @@ impl App {
     }
 
     pub(crate) fn new_project_window(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.new_project else { return };
+        let focused = egui::Id::new("new project window focused");
+        let Some(dialog) = &mut self.new_project else {
+            ctx.data_mut(|d| d.remove::<bool>(focused));
+            return;
+        };
         let mut open = true;
         let mut create = None;
         egui::Window::new("New project")
@@ -416,7 +431,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.label("Name");
                 let field = ui.add(egui::TextEdit::singleline(&mut dialog.name).hint_text("Corner bracket"));
-                if dialog.name.is_empty() {
+                if first_time(ui.ctx(), focused) {
                     field.request_focus();
                 }
                 ui.add_space(6.0);

@@ -447,6 +447,55 @@ impl ChatPanel {
         self.messages.push(Message::Assistant { model: "test-model".into(), items: vec![Item::Text(reply.to_owned())] });
     }
 
+    /// Two replies with one of everything a reply can hold, for checking the layout.
+    #[cfg(test)]
+    pub fn add_everything_for_test(&mut self) {
+        let call = |id: &str, name: &str, input: Value, result: Option<(bool, Value)>| {
+            Item::Tool(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input,
+                result,
+                answer: None,
+                other: String::new(),
+                picks: Vec::new(),
+            })
+        };
+        let markdown = "## Plan
+
+| Part | Size |
+|---|---|
+| Base | 60 x 40 |
+| Lid | 60 x 40 |
+
+```python
+part = Box(60, 40, 5)
+```
+
+- one
+- two";
+        for round in 0..2 {
+            self.messages.push(Message::User(format!("round {round}"), round == 1));
+            let question = json!({ "question": "Which size?", "options": [{ "label": "M3", "description": "small" }, { "label": "M4", "description": "" }] });
+            let many = json!({ "question": "Which parts?", "multi_select": true, "options": [{ "label": "Base" }, { "label": "Lid" }] });
+            self.messages.push(Message::Assistant {
+                model: "test-model".into(),
+                items: vec![
+                    Item::Text(markdown.into()),
+                    Item::Note("thinking about it".into()),
+                    call(&format!("a{round}"), "get_project", json!({}), Some((true, json!({ "ok": true })))),
+                    call(&format!("b{round}"), "get_project", json!({}), Some((false, json!("no such part")))),
+                    call(&format!("c{round}"), "add_feature", json!({ "part": "Base", "label": "Hole" }), None),
+                    call(&format!("d{round}"), "ask_user", question, None),
+                    call(&format!("e{round}"), "ask_user", many, None),
+                    Item::Text(markdown.into()),
+                ],
+            });
+        }
+        self.messages.push(Message::Error("Something went wrong".into()));
+        self.messages.push(Message::Notice("A notice".into()));
+    }
+
     /// The conversation as plain lines, and what the worker will be given to restore.
     #[cfg(test)]
     pub fn transcript(&self) -> (Vec<String>, Option<&Value>) {
@@ -818,7 +867,11 @@ impl ChatPanel {
                     !self.busy && !self.messages[i + 1..].iter().any(|m| matches!(m, Message::User(..)))
                 });
                 for (i, message) in self.messages.iter_mut().enumerate() {
-                    answered |= message_ui(ui, message, &mut self.markdown, open == Some(i), explain);
+                    // Each message gets its own id scope: Markdown tables are grids with a
+                    // fixed id, and two in one scope clash (egui draws red boxes over them).
+                    ui.push_id(i, |ui| {
+                        answered |= message_ui(ui, message, &mut self.markdown, open == Some(i), explain);
+                    });
                     ui.add_space(6.0);
                 }
             });
@@ -1190,10 +1243,10 @@ fn message_ui(
             if !model.is_empty() {
                 ui.weak(model.as_str());
             }
-            for item in items.iter_mut() {
+            for (j, item) in items.iter_mut().enumerate() {
                 match item {
                     Item::Text(text) => {
-                        egui_commonmark::CommonMarkViewer::new().show(ui, markdown, text.trim());
+                        ui.push_id(j, |ui| egui_commonmark::CommonMarkViewer::new().show(ui, markdown, text.trim()));
                     }
                     Item::Note(text) => {
                         ui.label(egui::RichText::new(text.trim()).italics().weak());

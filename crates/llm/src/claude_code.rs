@@ -130,6 +130,9 @@ impl ClaudeCodeChat {
                 .args(["--permission-mode", "dontAsk"])
                 // Keeps the user's personal hooks and settings out of this session.
                 .args(["--setting-sources", "project"])
+                // Thinking comes back as summaries the panel shows while it waits;
+                // without this setting Claude Code asks for none.
+                .args(["--settings", r#"{"showThinkingSummaries":true}"#])
                 .arg("--append-system-prompt")
                 .arg(&self.settings.extra_prompt);
             if !self.settings.model.is_empty() {

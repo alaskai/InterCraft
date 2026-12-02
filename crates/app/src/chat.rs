@@ -590,6 +590,9 @@ part = Box(60, 40, 5)
     /// Feed an event to the panel as if a reply had produced it, for tests.
     #[cfg(test)]
     pub fn inject(&mut self, event: ChatEvent) {
+        if !self.busy {
+            self.busy_since = std::time::Instant::now();
+        }
         self.busy = !matches!(event, ChatEvent::Done);
         self.apply_event(event);
     }
@@ -777,6 +780,7 @@ part = Box(60, 40, 5)
         }
         self.cancel.store(false, Ordering::Relaxed);
         self.busy = true;
+        self.busy_since = std::time::Instant::now();
         self.reply_cost = 0.0;
         let _ = self.worker().send(Command::Send { text: full, images });
     }
@@ -930,6 +934,7 @@ part = Box(60, 40, 5)
                     if ui.button("Stop").clicked() {
                         self.cancel.store(true, Ordering::Relaxed);
                     }
+                    ui.weak(format!("{}… {} s", self.doing(), self.busy_since.elapsed().as_secs()));
                 } else {
                     let can_send = (!self.input.trim().is_empty() || self.sketch.is_some()) && self.ready();
                     if ui.add_enabled(can_send, egui::Button::new("Send")).clicked() || (enter && can_send) {

@@ -55,6 +55,7 @@ fn main() {
         "allowed": arg_after(&args, "--allowedTools"),
         "permission": arg_after(&args, "--permission-mode"),
         "setting_sources": arg_after(&args, "--setting-sources"),
+        "settings": arg_after(&args, "--settings"),
         "api_key_in_env": std::env::var_os("ANTHROPIC_API_KEY").is_some() || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some(),
         "mcp_config_ok": mcp_ok,
         "resumed": resumed,

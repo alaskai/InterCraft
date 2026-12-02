@@ -196,6 +196,8 @@ pub struct ChatPanel {
     worker: Option<(Sender<Command>, Receiver<Reply>)>,
     cancel: Arc<AtomicBool>,
     busy: bool,
+    /// New chat set the last one aside, and it can still be brought back.
+    can_undo_clear: bool,
     /// Parts and groups that can be @ mentioned, refreshed by the app while the input has an @.
     mentionables: Vec<crate::mention::Mentionable>,
     /// Faces, edges and corners the user Alt-clicked in this chat.
@@ -250,6 +252,7 @@ impl ChatPanel {
             worker: None,
             cancel: Arc::new(AtomicBool::new(false)),
             busy: false,
+            can_undo_clear: false,
             mentionables: Vec::new(),
             references: Vec::new(),
             focus_end: false,
@@ -270,7 +273,9 @@ impl ChatPanel {
             ctx,
         };
         let mut panel = panel;
-        panel.load_saved();
+        if !panel.load_saved() {
+            panel.can_undo_clear = crate::chat_store::has_previous(&panel.project_dir);
+        }
         panel
     }
 
@@ -443,8 +448,40 @@ impl ChatPanel {
         (self.reply_cost, self.chat_cost, self.cost_known) = (0.0, 0.0, false);
         self.caption = Default::default();
         (self.sessions, self.restore) = (Value::Null, None);
-        if !self.load_saved() {
+        let loaded = self.load_saved();
+        if !loaded {
             self.messages.push(Message::Notice(format!("Opened {name}. This is a new conversation.")));
+        }
+        self.can_undo_clear = !loaded && crate::chat_store::has_previous(&self.project_dir);
+    }
+
+    /// Start over. The saved chat is set aside, not deleted, so it can be brought back.
+    fn new_chat(&mut self) {
+        self.messages.clear();
+        self.references.clear();
+        self.usage = Usage::default();
+        (self.reply_cost, self.chat_cost, self.cost_known) = (0.0, 0.0, false);
+        (self.sessions, self.restore) = (Value::Null, None);
+        self.can_undo_clear = crate::chat_store::set_aside(&self.project_dir) || self.can_undo_clear;
+        if self.worker.is_some() {
+            let _ = self.worker().send(Command::Reset);
+        }
+    }
+
+    /// Undo New chat: the messages, what they cost, and the model's own memory of them.
+    fn bring_back_chat(&mut self) {
+        self.can_undo_clear = false;
+        if !crate::chat_store::bring_back(&self.project_dir) {
+            return;
+        }
+        self.messages.clear();
+        if self.load_saved() {
+            // A worker already running needs the old conversation now; a new one gets it
+            // when it starts.
+            if let (Some((commands, _)), Some(saved)) = (&self.worker, self.restore.as_ref()) {
+                let _ = commands.send(Command::Restore(saved.clone()));
+                self.restore = None;
+            }
         }
     }
 
@@ -808,6 +845,7 @@ part = Box(60, 40, 5)
         }
         self.cancel.store(false, Ordering::Relaxed);
         self.busy = true;
+        self.can_undo_clear = false;
         self.busy_since = std::time::Instant::now();
         self.reply_cost = 0.0;
         let _ = self.worker().send(Command::Send { text: full, images });
@@ -923,13 +961,29 @@ part = Box(60, 40, 5)
 
     pub fn ui(&mut self, ui: &mut egui::Ui, context: Option<String>) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(self.summary()).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Settings").clicked() {
                     self.wants_settings = true;
                 }
+                // Up here, away from Send, since it clears the whole conversation.
+                let new = ui.add_enabled(!self.busy, egui::Button::new("New chat").small());
+                if new.on_disabled_hover_text("Wait for the reply to finish, or press Stop").clicked() {
+                    self.new_chat();
+                }
+                // The model's name takes what is left, cut short in a narrow panel.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(self.summary()).strong()).truncate());
+                });
             });
         });
+        if self.can_undo_clear && !self.busy {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Your last chat was cleared.");
+                if ui.button("Bring it back").clicked() {
+                    self.bring_back_chat();
+                }
+            });
+        }
         ui.separator();
 
         // Input sits at the bottom, the transcript fills the rest.
@@ -975,17 +1029,6 @@ part = Box(60, 40, 5)
                     let can_send = (!self.input.trim().is_empty() || self.sketch.is_some()) && self.ready();
                     if ui.add_enabled(can_send, egui::Button::new("Send")).clicked() || (enter && can_send) {
                         self.send(context.clone());
-                    }
-                }
-                if ui.add_enabled(!self.busy, egui::Button::new("New chat")).clicked() {
-                    self.messages.clear();
-                    self.references.clear();
-                    self.usage = Usage::default();
-                    (self.reply_cost, self.chat_cost, self.cost_known) = (0.0, 0.0, false);
-                    (self.sessions, self.restore) = (Value::Null, None);
-                    crate::chat_store::clear(&self.project_dir);
-                    if self.worker.is_some() {
-                        let _ = self.worker().send(Command::Reset);
                     }
                 }
                 // On the same line as the buttons, so attaching never pushes them out of view.

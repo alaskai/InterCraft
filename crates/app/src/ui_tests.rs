@@ -807,6 +807,40 @@ fn outside_edits_are_reloaded_recorded_and_captioned() {
 }
 
 #[test]
+fn outside_changes_show_their_old_outline_until_kept_or_undone() {
+    let _one = one_at_a_time();
+    let project = example_project("review");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let volume = |app: &App| app.state.latest_report(app.state.project.as_ref().unwrap().part("RodBracket").unwrap()).map(|r| r.volume);
+    let before = volume(h.state()).unwrap();
+    let width = |w: f64| serde_json::json!({ "part": "RodBracket", "feature_id": "f010", "name": "width", "value": w });
+
+    // Another agent (a Claude Code terminal, say) makes the bracket wider.
+    let mut agent = intercraft_tools::ToolHost::new(project.clone());
+    agent.call("set_param", &width(60.0)).unwrap();
+    wait_until(&mut h, "the wider bracket", |app| built(app) && volume(app).is_some_and(|v| v > before));
+    assert_eq!(h.state().state.viewport.ghost_count(), 1, "the old outline is kept");
+    assert!(h.query_by_label_contains("1 part changed").is_some());
+    shot(&mut h, "review-outline");
+
+    // Undo all goes back to before the change and clears the outline.
+    click(&mut h, "Undo all");
+    wait_until(&mut h, "the undo", |app| built(app) && volume(app).is_some_and(|v| (v - before).abs() < 1e-6));
+    assert_eq!(h.state().state.viewport.ghost_count(), 0);
+    assert!(h.state().state.review.is_none());
+
+    // Keep leaves the change and clears the outline.
+    agent.call("set_param", &width(50.0)).unwrap();
+    wait_until(&mut h, "the second change", |app| built(app) && volume(app).is_some_and(|v| v > before) && app.state.viewport.ghost_count() == 1);
+    click(&mut h, "Keep");
+    h.run_steps(3);
+    assert_eq!(h.state().state.viewport.ghost_count(), 0);
+    assert!(volume(h.state()).unwrap() > before);
+    assert!(h.query_by_label_contains("part changed").is_none());
+}
+
+#[test]
 fn opening_a_folder_finds_its_project_or_offers_to_make_one() {
     let _one = one_at_a_time();
     let project = example_project("open-folder");

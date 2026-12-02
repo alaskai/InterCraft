@@ -446,6 +446,39 @@ fn a_part_moved_again_before_it_was_built_is_only_built_once() {
 }
 
 #[test]
+fn the_worker_names_what_was_pointed_at() {
+    let _one = one_at_a_time();
+    if !worker_available() {
+        return;
+    }
+    use intercraft_geo::{FeatureInput, GeoEvent, GeometryBackend, RebuildRequest};
+    let mut worker = intercraft_geo::PythonWorker::spawn(|| {}).unwrap();
+    let feature = FeatureInput::snippet("f010", "part = Box(40, 30, 20)", &serde_json::Map::new());
+    let results = worker
+        .build_blocking(RebuildRequest { part: "Block".into(), features: vec![feature], placement: Some([100.0, 0.0, 0.0, 0.0, 0.0, 0.0]) })
+        .unwrap();
+    let mesh = results.last().unwrap().mesh.clone().unwrap();
+    let key = intercraft_geo::Mesh::key_of(&mesh).unwrap();
+    let mut ask = |kind: &str, index: Option<usize>, point: Option<[f32; 3]>| {
+        let id = worker.request_reference(&key, kind, index, point).unwrap();
+        loop {
+            match worker.try_recv() {
+                Some(GeoEvent::Info { id: got, data }) if got == id => return data,
+                Some(GeoEvent::Error { error, .. }) => panic!("{error}"),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    };
+    // A point on the top, in assembly mm (the block sits 100 mm along X).
+    let top = ask("face_at", None, Some([105.0, 3.0, 10.0]));
+    assert_eq!((top["kind"].as_str(), top["type"].as_str()), (Some("face"), Some("plane")), "{top}");
+    assert_eq!(top["normal"], json!([0.0, 0.0, 1.0]));
+    assert_eq!(top["centre"], json!([100.0, 0.0, 10.0]));
+    let edge = ask("edge", Some(0), None);
+    assert_eq!((edge["kind"].as_str(), edge["index"].as_u64()), (Some("edge"), Some(0)), "{edge}");
+}
+
+#[test]
 fn an_assembly_splits_into_parts_where_they_sat() {
     let _one = one_at_a_time();
     if !worker_available() {

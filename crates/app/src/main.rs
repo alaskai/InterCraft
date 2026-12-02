@@ -802,6 +802,19 @@ impl State {
                     self.set_visible(&name, hidden);
                 }
             }
+            // Blender's numpad: 5 (or O) for no perspective, 1, 3 and 7 for front, right
+            // and top, with Ctrl for the opposite side.
+            if ui.input(|i| i.key_pressed(egui::Key::Num5) || (i.key_pressed(egui::Key::O) && !i.modifiers.command)) {
+                self.viewport.ortho = !self.viewport.ortho;
+            }
+            let ctrl = ui.input(|i| i.modifiers.command);
+            for (key, view, opposite) in [(egui::Key::Num1, "front", "back"), (egui::Key::Num3, "right", "left"), (egui::Key::Num7, "top", "bottom")] {
+                if ui.input(|i| i.key_pressed(key)) {
+                    if let Some((yaw, pitch)) = view_direction(if ctrl { opposite } else { view }) {
+                        self.viewport.look_from(yaw, pitch);
+                    }
+                }
+            }
         }
         if self.measure.active && !typing && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.measure.picks.is_empty() {
@@ -824,6 +837,10 @@ impl State {
                     }
                     if ui.selectable_label(self.viewport.show_edges, "Edges").on_hover_text("Show edges (E)").clicked() {
                         self.viewport.show_edges = !self.viewport.show_edges;
+                    }
+                    let ortho_tip = "No perspective, like a drawing (O or numpad 5). Numpad 1, 3 and 7 look from the front, right and top; Ctrl for the other side.";
+                    if ui.selectable_label(self.viewport.ortho, "Ortho").on_hover_text(ortho_tip).clicked() {
+                        self.viewport.ortho = !self.viewport.ortho;
                     }
                     let printing = self.print_check.is_some();
                     if ui.selectable_label(printing, "Print check").on_hover_text("Check the selected part for 3D printing").clicked() {

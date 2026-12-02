@@ -1388,6 +1388,73 @@ fn openai_compatible_server_settings() {
     h.get_by_label_contains("must start with https://");
 }
 
+/// Drag with a given button and keys held, in small steps like a real hand.
+fn drag_with(h: &mut Harness<'static, App>, button: egui::PointerButton, keys: egui::Modifiers, from: egui::Pos2, to: egui::Pos2) {
+    h.event(egui::Event::ModifiersChanged(keys));
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: from, button, pressed: true, modifiers: keys });
+    h.step();
+    for t in [0.25, 0.5, 0.75, 1.0] {
+        h.event(egui::Event::PointerMoved(from + (to - from) * t));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton { pos: to, button, pressed: false, modifiers: keys });
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+}
+
+#[test]
+fn the_camera_moves_like_blender() {
+    let _one = one_at_a_time();
+    let project = example_project("camera");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let camera = |h: &Harness<'static, App>| h.state().state.viewport.camera();
+    let rect = camera(&h).4.expect("drawn");
+    let (from, to) = (rect.center(), rect.center() + egui::vec2(60.0, 30.0));
+
+    // Shift + middle drag pans: the target moves, the view doesn't turn.
+    let (target, yaw, pitch, distance, _) = camera(&h);
+    drag_with(&mut h, egui::PointerButton::Middle, egui::Modifiers::SHIFT, from, to);
+    let after = camera(&h);
+    assert!(after.0.distance(target) > 1.0 && after.1 == yaw && after.2 == pitch, "{after:?}");
+    // The same with the left button, for a touchpad.
+    drag_with(&mut h, egui::PointerButton::Primary, egui::Modifiers::SHIFT, from, to);
+    assert!(camera(&h).0.distance(after.0) > 1.0 && camera(&h).1 == yaw);
+
+    // Ctrl + drag zooms; dragging down moves away.
+    drag_with(&mut h, egui::PointerButton::Middle, egui::Modifiers::COMMAND, from, to);
+    assert!(camera(&h).3 > distance * 1.1, "{:?}", camera(&h));
+
+    // A plain middle drag orbits.
+    drag_with(&mut h, egui::PointerButton::Middle, egui::Modifiers::NONE, from, to);
+    assert!(camera(&h).1 != yaw);
+
+    // O for no perspective, numpad 7 for the top, and clicking still picks the part.
+    h.hover_at(rect.center());
+    h.step();
+    h.key_press(egui::Key::O);
+    h.key_press(egui::Key::Num7);
+    h.key_press(egui::Key::F);
+    h.run_steps(3);
+    assert!(h.state().state.viewport.ortho);
+    assert!(camera(&h).2 > 1.5, "looking down: {:?}", camera(&h));
+    shot(&mut h, "ortho-top");
+    h.state_mut().state.selected_part = None;
+    click_at(&mut h, rect.center());
+    assert_eq!(h.state().state.selected_part.as_deref(), Some("RodBracket"));
+    // Zooming in without perspective never cuts into the model.
+    for _ in 0..3 {
+        drag_with(&mut h, egui::PointerButton::Middle, egui::Modifiers::COMMAND, to, from);
+    }
+    h.state_mut().state.selected_part = None;
+    click_at(&mut h, rect.center());
+    assert_eq!(h.state().state.selected_part.as_deref(), Some("RodBracket"), "zoomed in: {:?}", camera(&h));
+    shot(&mut h, "ortho-zoomed");
+}
+
 fn drag(h: &mut Harness<'static, App>, from: egui::Pos2, to: egui::Pos2) {
     h.hover_at(from);
     h.step();

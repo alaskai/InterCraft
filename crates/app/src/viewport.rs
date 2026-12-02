@@ -435,6 +435,8 @@ pub struct Viewport {
     texture_id: Option<egui::TextureId>,
     meshes: BTreeMap<String, GpuMesh>,
     pub show_edges: bool,
+    /// Draw without perspective, like a technical drawing (Blender's numpad 5).
+    pub ortho: bool,
     pub section: Option<Section>,
     /// Leave out the clash volumes, which only fit the parts where they were checked.
     pub hide_overlays: bool,
@@ -646,6 +648,7 @@ impl Viewport {
             texture_id: None,
             meshes: BTreeMap::new(),
             show_edges: true,
+            ortho: false,
             section: None,
             hide_overlays: false,
             frame: None,
@@ -813,12 +816,24 @@ impl Viewport {
     }
 
     /// Frame everything that is visible.
+    /// Look from a direction, as (yaw, pitch) in radians, keeping the target and zoom.
+    pub fn look_from(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = yaw;
+        self.pitch = pitch.clamp(-1.55, 1.55);
+    }
+
     pub fn fit(&mut self) {
         let bounds = self.visible_bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
         if let Some((lo, hi)) = bounds {
             self.target = (lo + hi) * 0.5;
             self.distance = ((hi - lo).length() * 1.4).max(1.0);
         }
+    }
+
+    /// Target, yaw, pitch and zoom, and the drawn area, for tests.
+    #[cfg(test)]
+    pub fn camera(&self) -> (Vec3, f32, f32, f32, Option<egui::Rect>) {
+        (self.target, self.yaw, self.pitch, self.distance, self.frame.map(|f| f.rect))
     }
 
     fn eye_offset(&self) -> Vec3 {
@@ -838,15 +853,19 @@ impl Viewport {
         let right = Vec3::Z.cross(back).normalize();
         let up = back.cross(right);
 
-        if response.dragged_by(egui::PointerButton::Primary) {
-            let d = response.drag_delta();
-            self.yaw -= d.x * 0.008;
-            self.pitch = (self.pitch + d.y * 0.008).clamp(-1.55, 1.55);
-        }
-        if response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
-            let d = response.drag_delta();
+        // Blender's way: middle drag orbits, Shift pans and Ctrl zooms. Left drag does
+        // the same for a touchpad, and right drag still pans.
+        let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+        let main_drag = response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Middle);
+        let d = response.drag_delta();
+        if response.dragged_by(egui::PointerButton::Secondary) || (main_drag && shift) {
             let mm_per_point = self.distance * 0.82 / rect.height();
             self.target += (-right * d.x + up * d.y) * mm_per_point;
+        } else if main_drag && ctrl {
+            self.distance = (self.distance * (d.y * 0.01).exp()).clamp(0.5, 100_000.0);
+        } else if main_drag {
+            self.yaw -= d.x * 0.008;
+            self.pitch = (self.pitch + d.y * 0.008).clamp(-1.55, 1.55);
         }
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -908,7 +927,7 @@ impl Viewport {
             section: self.section,
             show: Show::Visible,
             overlays: !self.hide_overlays,
-            flat: false,
+            flat: self.ortho,
         };
         let view_proj = self.draw(targets, &scene);
         self.frame = Some(Frame { view_proj, inverse: view_proj.inverse(), rect });
@@ -1044,11 +1063,14 @@ impl Viewport {
 
     /// Draw a scene into `targets`. Returns the view-projection matrix it used.
     fn draw(&self, targets: &Targets, scene: &Scene) -> Mat4 {
-        let offset = orbit(scene.yaw, scene.pitch) * scene.distance;
+        // Without perspective the zoom is only the framing, so the eye stays well back
+        // and zooming in never puts it inside the model, where the near plane cuts it.
+        let eye_distance = if scene.flat { scene.distance * 4.0 + 2000.0 } else { scene.distance };
+        let offset = orbit(scene.yaw, scene.pitch) * eye_distance;
         let eye = scene.target + offset;
         let view = look_at(eye, scene.target, Vec3::Z);
         let near = (scene.distance * 0.01).max(0.01);
-        let far = scene.distance * 20.0 + 1000.0;
+        let far = eye_distance + scene.distance * 20.0 + 1000.0;
         let proj = if scene.flat {
             // The same framing the perspective camera has at the target's distance.
             let half = scene.distance * (45f32.to_radians() * 0.5).tan();

@@ -202,11 +202,21 @@ fn play(stream: &mut TcpStream, name: &str, round: usize, attempt: u32) {
         "http401" => return respond_error(stream, 401, "invalid x-api-key"),
         "always500" => return respond_error(stream, 500, "internal error"),
         "overload" if attempt == 0 => return respond_error(stream, 529, "overloaded"),
+        "flaky" if attempt == 0 => return respond_error(stream, 400, "no luck this time"),
+        "flaky_tool" if round == 1 && attempt == 0 => return respond_error(stream, 400, "no luck this time"),
         _ => {}
     }
     let mut sse = Sse::open(stream);
     sse.start();
     match (name, round) {
+        ("flaky", _) | ("flaky_tool", 1) => {
+            sse.text(0, &["ok"]);
+            sse.end("end_turn");
+        }
+        ("flaky_tool", 0) => {
+            sse.tool(0, "t1", "add_part", &["{\"name\": \"A\"}"]);
+            sse.end("tool_use");
+        }
         ("tools", 0) => {
             sse.tool(0, "t1", "add_part", &["{\"na", "me\": \"A\"}"]);
             sse.end("tool_use");
@@ -333,6 +343,43 @@ fn send(chat: &mut AnthropicChat, text: &str) -> (anyhow::Result<()>, Vec<ChatEv
     let cancel = AtomicBool::new(false);
     let result = chat.send(text, &mut tools, &mut |e| events.push(e), &cancel);
     (result, events, tools)
+}
+
+fn retry(chat: &mut AnthropicChat, text: &str) -> (anyhow::Result<()>, Vec<ChatEvent>, Tools) {
+    let mut tools = Tools { calls: Vec::new() };
+    let mut events = Vec::new();
+    let cancel = AtomicBool::new(false);
+    let result = chat.retry(text, &[], &mut tools, &mut |e| events.push(e), &cancel);
+    (result, events, tools)
+}
+
+#[test]
+fn trying_again_after_an_error_does_not_add_the_message_twice() {
+    let mut chat = new_chat();
+    let token = "scenario:flaky#a";
+    assert!(send(&mut chat, token).0.is_err());
+    let (result, _, _) = retry(&mut chat, token);
+    assert!(result.is_ok(), "{result:?}");
+    let last = requests_for(token).pop().unwrap();
+    assert_eq!(last["messages"].as_array().unwrap().len(), 1, "{last}");
+    assert_eq!(last["messages"][0]["content"].as_array().unwrap().len(), 1, "the words once: {last}");
+}
+
+#[test]
+fn trying_again_after_a_tool_round_does_not_run_the_tool_again() {
+    let mut chat = new_chat();
+    let token = "scenario:flaky_tool#a";
+    let (first, _, tools) = send(&mut chat, token);
+    assert!(first.is_err());
+    assert_eq!(tools.calls.len(), 1);
+    let (result, _, tools) = retry(&mut chat, token);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(tools.calls.is_empty(), "{:?}", tools.calls);
+    let last = requests_for(token).pop().unwrap();
+    let messages = last["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{last}");
+    let results = messages[2]["content"].as_array().unwrap();
+    assert!(results.iter().all(|b| b["type"] == "tool_result"), "{last}");
 }
 
 /// Runs a scenario, then a normal follow-up message that must succeed.

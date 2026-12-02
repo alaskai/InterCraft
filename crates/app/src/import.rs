@@ -55,12 +55,15 @@ impl Import {
     pub fn window(&self, ctx: &egui::Context) -> Option<Choice> {
         let mut choice = None;
         let mut open = true;
-        egui::Window::new("Import STEP")
-            .open(&mut open)
+        let mut window = egui::Window::new("Import STEP")
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+        // Separating can't be stopped halfway, so there is nothing to close then.
+        if !matches!(self.stage, Stage::Splitting(..)) {
+            window = window.open(&mut open);
+        }
+        window.show(ctx, |ui| {
                 ui.set_max_width(380.0);
                 ui.strong(self.file_name());
                 ui.add_space(4.0);
@@ -70,12 +73,16 @@ impl Import {
                             ui.spinner();
                             ui.label("Reading the file. A big assembly can take a minute or two.");
                         });
+                        if ui.button("Cancel").on_hover_text("The file is still read in the background, then ignored").clicked() {
+                            choice = Some(Choice::Cancel);
+                        }
                     }
                     Stage::Splitting(_, split, done) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(format!("Separating the parts: {done} of {}", split.parts.len()));
                         });
+                        ui.weak("This can't be stopped halfway. The window closes when it is done.");
                     }
                     Stage::Failed(error) => {
                         ui.colored_label(ui.visuals().error_fg_color, format!("Couldn't import it: {error}"));

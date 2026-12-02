@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use crate::settings::{self, Explain, KeySource, Provider, Settings, EFFORTS};
 
 enum Command {
-    Send { text: String, images: Vec<String> },
+    Send { text: String, images: Vec<String>, again: bool },
     Reset,
     Configure(Config),
     /// Pick up the conversations saved with the project.
@@ -196,6 +196,9 @@ pub struct ChatPanel {
     worker: Option<(Sender<Command>, Receiver<Reply>)>,
     cancel: Arc<AtomicBool>,
     busy: bool,
+    /// What was last sent to the model, and whether the reply to it failed.
+    last_sent: Option<(String, Vec<String>)>,
+    failed: bool,
     /// New chat set the last one aside, and it can still be brought back.
     can_undo_clear: bool,
     /// Parts and groups that can be @ mentioned, refreshed by the app while the input has an @.
@@ -252,6 +255,8 @@ impl ChatPanel {
             worker: None,
             cancel: Arc::new(AtomicBool::new(false)),
             busy: false,
+            last_sent: None,
+            failed: false,
             can_undo_clear: false,
             mentionables: Vec::new(),
             references: Vec::new(),
@@ -448,6 +453,7 @@ impl ChatPanel {
         (self.reply_cost, self.chat_cost, self.cost_known) = (0.0, 0.0, false);
         self.caption = Default::default();
         (self.sessions, self.restore) = (Value::Null, None);
+        (self.last_sent, self.failed) = (None, false);
         let loaded = self.load_saved();
         if !loaded {
             self.messages.push(Message::Notice(format!("Opened {name}. This is a new conversation.")));
@@ -457,6 +463,7 @@ impl ChatPanel {
 
     /// Start over. The saved chat is set aside, not deleted, so it can be brought back.
     fn new_chat(&mut self) {
+        (self.last_sent, self.failed) = (None, false);
         self.messages.clear();
         self.references.clear();
         self.usage = Usage::default();
@@ -848,7 +855,25 @@ part = Box(60, 40, 5)
         self.can_undo_clear = false;
         self.busy_since = std::time::Instant::now();
         self.reply_cost = 0.0;
-        let _ = self.worker().send(Command::Send { text: full, images });
+        self.failed = false;
+        self.last_sent = Some((full.clone(), images.clone()));
+        let _ = self.worker().send(Command::Send { text: full, images, again: false });
+    }
+
+    /// Whether the newest reply failed and can be asked for again.
+    fn can_retry(&self) -> bool {
+        self.failed && !self.busy && self.ready() && self.last_sent.is_some()
+    }
+
+    /// Ask for the reply that failed, without adding the message a second time.
+    fn try_again(&mut self) {
+        let Some((text, images)) = self.last_sent.clone() else { return };
+        self.cancel.store(false, Ordering::Relaxed);
+        self.busy = true;
+        self.failed = false;
+        self.busy_since = std::time::Instant::now();
+        self.reply_cost = 0.0;
+        let _ = self.worker().send(Command::Send { text, images, again: true });
     }
 
     /// Drain replies from the worker. Returns the part the model last touched, so the
@@ -866,6 +891,7 @@ part = Box(60, 40, 5)
                 }
                 Reply::Failed(error) => {
                     self.messages.push(Message::Error(error));
+                    self.failed = true;
                     self.busy = false;
                     self.caption.finish();
                 }
@@ -1057,6 +1083,7 @@ part = Box(60, 40, 5)
         let mut answered = false;
         // A suggested next step the user clicked.
         let mut next = None;
+        let mut again = false;
         let explain = self.settings.explain;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1084,6 +1111,9 @@ part = Box(60, 40, 5)
                     });
                     ui.add_space(6.0);
                 }
+                if self.can_retry() && ui.button("Try again").on_hover_text("Ask the model for that reply again").clicked() {
+                    again = true;
+                }
             });
 
         // Once every question in the reply has an answer, send them together.
@@ -1093,6 +1123,9 @@ part = Box(60, 40, 5)
             }
         } else if let Some(step) = next {
             self.send_text(step, context);
+        }
+        if again {
+            self.try_again();
         }
     }
 
@@ -1726,7 +1759,7 @@ fn run_worker(
 
     for command in commands {
         match command {
-            Command::Send { text, images } => {
+            Command::Send { text, images, again } => {
                 let mut on_event = |event| {
                     let _ = replies.send(Reply::Event(event));
                     ctx.request_repaint();
@@ -1736,7 +1769,12 @@ fn run_worker(
                     Provider::ClaudeCode => &mut claude_code,
                     Provider::OpenAi => &mut openai,
                 };
-                let reply = match chat.send_with_images(&text, &images, &mut tools, &mut on_event, &cancel) {
+                let asked = if again {
+                    chat.retry(&text, &images, &mut tools, &mut on_event, &cancel)
+                } else {
+                    chat.send_with_images(&text, &images, &mut tools, &mut on_event, &cancel)
+                };
+                let reply = match asked {
                     Ok(()) => None,
                     Err(e) if e.is::<Cancelled>() => Some(Reply::Stopped),
                     Err(e) => Some(Reply::Failed(format!("{e:#}"))),

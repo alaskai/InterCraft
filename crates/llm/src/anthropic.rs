@@ -306,6 +306,64 @@ impl ChatSession for AnthropicChat {
         let mut content: Vec<Value> = images.iter().map(|data| image_block(data)).collect();
         content.push(json!({ "type": "text", "text": text }));
         self.push_user_content(content);
+        self.reply(tools, on_event, cancel)
+    }
+
+    fn retry(
+        &mut self,
+        text: &str,
+        images: &[String],
+        tools: &mut dyn ToolExecutor,
+        on_event: &mut dyn FnMut(ChatEvent),
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        // Still waiting for an answer: the history ends with this message, or with the
+        // results of tools it ran. Anything else means it never got in.
+        let waiting = self.messages.last().is_some_and(|last| {
+            let mut blocks = last["content"].as_array().into_iter().flatten();
+            last["role"] == "user" && blocks.any(|b| b["type"] == "tool_result" || b["text"] == text)
+        });
+        if waiting {
+            self.reply(tools, on_event, cancel)
+        } else {
+            self.send_with_images(text, images, tools, on_event, cancel)
+        }
+    }
+
+    fn reset(&mut self) {
+        self.messages.clear();
+    }
+
+    fn state(&self) -> Value {
+        json!({ "messages": crate::saved_messages(&self.messages) })
+    }
+
+    fn restore(&mut self, state: &Value) {
+        if let Some(messages) = crate::restored_messages(state) {
+            self.messages = messages;
+        }
+    }
+}
+
+impl AnthropicChat {
+    /// A reply resumed after `pause_turn` continues the same assistant turn, so its
+    /// blocks join the paused message instead of starting a second assistant message.
+    fn push_assistant_content(&mut self, mut blocks: Vec<Value>) {
+        if let Some(last) = self.messages.last_mut() {
+            if last["role"] == "assistant" {
+                if let Some(content) = last["content"].as_array_mut() {
+                    content.append(&mut blocks);
+                    return;
+                }
+            }
+        }
+        self.messages.push(json!({ "role": "assistant", "content": blocks }));
+    }
+
+    /// Adds to the trailing user message if there is one, so roles keep alternating
+    /// (for example after Stop left tool results as the last message).
+    /// Send the history, and keep going while the model calls tools.
+    fn reply(&mut self, tools: &mut dyn ToolExecutor, on_event: &mut dyn FnMut(ChatEvent), cancel: &AtomicBool) -> Result<()> {
         let definitions = tools.definitions();
 
         for _ in 0..MAX_ROUNDS {
@@ -368,38 +426,6 @@ impl ChatSession for AnthropicChat {
         Ok(())
     }
 
-    fn reset(&mut self) {
-        self.messages.clear();
-    }
-
-    fn state(&self) -> Value {
-        json!({ "messages": crate::saved_messages(&self.messages) })
-    }
-
-    fn restore(&mut self, state: &Value) {
-        if let Some(messages) = crate::restored_messages(state) {
-            self.messages = messages;
-        }
-    }
-}
-
-impl AnthropicChat {
-    /// A reply resumed after `pause_turn` continues the same assistant turn, so its
-    /// blocks join the paused message instead of starting a second assistant message.
-    fn push_assistant_content(&mut self, mut blocks: Vec<Value>) {
-        if let Some(last) = self.messages.last_mut() {
-            if last["role"] == "assistant" {
-                if let Some(content) = last["content"].as_array_mut() {
-                    content.append(&mut blocks);
-                    return;
-                }
-            }
-        }
-        self.messages.push(json!({ "role": "assistant", "content": blocks }));
-    }
-
-    /// Adds to the trailing user message if there is one, so roles keep alternating
-    /// (for example after Stop left tool results as the last message).
     fn push_user_content(&mut self, mut blocks: Vec<Value>) {
         if let Some(last) = self.messages.last_mut() {
             if last["role"] == "user" {

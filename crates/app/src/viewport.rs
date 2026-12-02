@@ -1309,21 +1309,11 @@ impl Viewport {
         self.frame?.project(Vec3::from(p))
     }
 
-    /// The corner, edge or surface point under the cursor, snapping to corners and
-    /// edges within a few points. Hidden geometry is ignored.
-    pub fn pick(&self, cursor: egui::Pos2) -> Option<Hit> {
-        let frame = self.frame?;
-        if !frame.rect.contains(cursor) {
-            return None;
-        }
-        let (origin, dir) = frame.ray(cursor);
-        let visible = || self.meshes.iter().filter(|(_, m)| m.visible);
+    /// The nearest surface a ray meets, as a distance along it and the part it is on.
+    fn surface_along(&self, origin: Vec3, dir: Vec3) -> Option<(f32, &str)> {
         let cut = |p: Vec3| self.section.is_some_and(|s| s.cuts(p));
-
-        // Nearest surface along the ray, used both as a fallback pick and to hide
-        // corners and edges that sit behind other geometry.
         let mut surface: Option<(f32, &str)> = None;
-        for (name, mesh) in visible() {
+        for (name, mesh) in self.meshes.iter().filter(|(_, m)| m.visible) {
             let p = &mesh.cpu.positions;
             // Into the mesh's own frame. The motion is rigid, so distances along the ray agree.
             let back = mesh.motion.inverse();
@@ -1337,6 +1327,48 @@ impl Viewport {
                 }
             }
         }
+        surface
+    }
+
+    /// Whether the model hides a point from the camera, as last drawn.
+    pub fn occluded(&self, point: [f32; 3]) -> bool {
+        let Some(frame) = self.frame else { return false };
+        let p = Vec3::from(point);
+        let Some(screen) = frame.project(p) else { return false };
+        let (origin, dir) = frame.ray(screen);
+        let depth = (p - origin).dot(dir);
+        // A little slack, since a pin sits on the surface it was put on.
+        self.surface_along(origin, dir).is_some_and(|(t, _)| t < depth - 0.5 - 0.0002 * depth)
+    }
+
+    /// The camera as last drawn, to tell when it has moved.
+    pub fn view_key(&self) -> Option<[f32; 16]> {
+        self.frame.map(|f| f.view_proj.to_cols_array())
+    }
+
+    /// A point `mm` beyond another, as seen from the camera.
+    #[cfg(test)]
+    pub fn beyond(&self, point: [f32; 3], mm: f32) -> [f32; 3] {
+        let frame = self.frame.expect("drawn");
+        let p = Vec3::from(point);
+        let (_, dir) = frame.ray(frame.project(p).expect("in view"));
+        (p + dir * mm).to_array()
+    }
+
+    /// The corner, edge or surface point under the cursor, snapping to corners and
+    /// edges within a few points. Hidden geometry is ignored.
+    pub fn pick(&self, cursor: egui::Pos2) -> Option<Hit> {
+        let frame = self.frame?;
+        if !frame.rect.contains(cursor) {
+            return None;
+        }
+        let (origin, dir) = frame.ray(cursor);
+        let visible = || self.meshes.iter().filter(|(_, m)| m.visible);
+        let cut = |p: Vec3| self.section.is_some_and(|s| s.cuts(p));
+
+        // Nearest surface along the ray, used both as a fallback pick and to hide
+        // corners and edges that sit behind other geometry.
+        let surface = self.surface_along(origin, dir);
         let in_view = |p: Vec3| {
             let along = (p - origin).dot(dir);
             surface.is_none_or(|(t, _)| along <= t + 0.002 * t + 0.05)

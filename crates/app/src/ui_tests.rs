@@ -23,6 +23,8 @@ fn sandbox_dirs() -> PathBuf {
         std::env::set_var("INTERCRAFT_CONFIG_DIR", root.join("config"));
         std::env::set_var("INTERCRAFT_PROJECTS_DIR", root.join("projects"));
         std::env::remove_var("ANTHROPIC_API_KEY");
+        // Never the real Claude Code: a test that sends a message must not use anyone's plan.
+        std::env::set_var("INTERCRAFT_CLAUDE_BIN", root.join("no-claude-in-tests.exe"));
         // Tests start past the first-run question, in the advanced layout.
         std::fs::write(root.join("config/settings.json"), r#"{"onboarded": true}"#).unwrap();
     });
@@ -578,6 +580,76 @@ fn settings_and_the_simple_layout_survive_a_restart() {
     assert!(h.query_all_by_label_contains("RodBracket/040_fillet.py").count() == 0, "the snippet path should be hidden");
     assert!(h.query_all_by_label("Move part").count() >= 1 && h.query_all_by_label("Placement").count() == 0);
     shot(&mut h, "simple-layout");
+}
+
+/// The warnings egui draws over widgets that share an id: a red box and "🔥" text.
+fn id_clashes(h: &Harness<'static, App>) -> Vec<String> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.text.starts_with('🔥') => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_busy_chat_draws_without_id_clashes() {
+    let _one = one_at_a_time();
+    let project = example_project("chat-clash");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    h.state_mut().state.chat.add_everything_for_test();
+    for _ in 0..4 {
+        h.step();
+        let clashes = id_clashes(&h);
+        assert!(clashes.is_empty(), "{clashes:#?}");
+    }
+}
+
+#[test]
+fn typing_at_in_the_chat_lists_parts_to_pick() {
+    let _one = one_at_a_time();
+    let (mut h, _project) = five_part_project("mentions");
+    let hint = "Chat message";
+    h.get_by_label(hint).click();
+    h.run_steps(2);
+    h.get_by_label(hint).type_text("make @le");
+    h.run_steps(2);
+    assert_eq!(h.state().state.chat.input_text(), "make @le", "typing reached the box");
+    // Enter picks the highlighted suggestion instead of sending.
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().state.chat.input_text(), "make @Leaf ");
+    h.get_by_label(hint).type_text("touch @ki");
+    h.run_steps(2);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    let input = h.state().state.chat.input_text().to_owned();
+    assert_eq!(input, "make @Leaf touch @kit ", "a group that starts with the letters comes first");
+    // What the model is told about them.
+    let note = crate::mention::note(&input, &h.state().state.mentionables()).unwrap();
+    assert!(note.contains("part 'Leaf' in group 'kit/Hinge'") && note.contains("mm, centred at ("), "{note}");
+    assert!(note.contains("group 'kit' (4 parts)"), "{note}");
+}
+
+#[test]
+fn a_reply_says_what_it_is_doing_while_it_runs() {
+    let _one = one_at_a_time();
+    let project = example_project("doing");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let chat = &mut h.state_mut().state.chat;
+    chat.inject(intercraft_llm::ChatEvent::ReplyStarted { model: "m".into() });
+    assert_eq!(chat.doing(), "Thinking");
+    chat.inject(intercraft_llm::ChatEvent::NoteDelta("Planning the bore".into()));
+    assert_eq!(chat.doing(), "Thinking");
+    chat.inject(intercraft_llm::ChatEvent::ToolStarted { id: "t".into(), name: "add_feature".into(), input: serde_json::json!({}) });
+    assert_eq!(chat.doing(), "Running add_feature");
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("Running add_feature…").is_some());
+    assert!(h.query_by_label_contains("Planning the bore").is_some(), "the thinking note shows");
 }
 
 #[test]
@@ -1314,6 +1386,73 @@ fn openai_compatible_server_settings() {
     h.step();
     h.step();
     h.get_by_label_contains("must start with https://");
+}
+
+/// Drag with a given button and keys held, in small steps like a real hand.
+fn drag_with(h: &mut Harness<'static, App>, button: egui::PointerButton, keys: egui::Modifiers, from: egui::Pos2, to: egui::Pos2) {
+    h.event(egui::Event::ModifiersChanged(keys));
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: from, button, pressed: true, modifiers: keys });
+    h.step();
+    for t in [0.25, 0.5, 0.75, 1.0] {
+        h.event(egui::Event::PointerMoved(from + (to - from) * t));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton { pos: to, button, pressed: false, modifiers: keys });
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+}
+
+#[test]
+fn the_camera_moves_like_blender() {
+    let _one = one_at_a_time();
+    let project = example_project("camera");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let camera = |h: &Harness<'static, App>| h.state().state.viewport.camera();
+    let rect = camera(&h).4.expect("drawn");
+    let (from, to) = (rect.center(), rect.center() + egui::vec2(60.0, 30.0));
+
+    // Shift + middle drag pans: the target moves, the view doesn't turn.
+    let (target, yaw, pitch, distance, _) = camera(&h);
+    drag_with(&mut h, egui::PointerButton::Middle, egui::Modifiers::SHIFT, from, to);
+    let after = camera(&h);
+    assert!(after.0.distance(target) > 1.0 && after.1 == yaw && after.2 == pitch, "{after:?}");
+    // The same with the left button, for a touchpad.
+    drag_with(&mut h, egui::PointerButton::Primary, egui::Modifiers::SHIFT, from, to);
+    assert!(camera(&h).0.distance(after.0) > 1.0 && camera(&h).1 == yaw);
+
+    // Ctrl + drag zooms; dragging down moves away.
+    drag_with(&mut h, egui::PointerButton::Middle, egui::Modifiers::COMMAND, from, to);
+    assert!(camera(&h).3 > distance * 1.1, "{:?}", camera(&h));
+
+    // A plain middle drag orbits.
+    drag_with(&mut h, egui::PointerButton::Middle, egui::Modifiers::NONE, from, to);
+    assert!(camera(&h).1 != yaw);
+
+    // O for no perspective, numpad 7 for the top, and clicking still picks the part.
+    h.hover_at(rect.center());
+    h.step();
+    h.key_press(egui::Key::O);
+    h.key_press(egui::Key::Num7);
+    h.key_press(egui::Key::F);
+    h.run_steps(3);
+    assert!(h.state().state.viewport.ortho);
+    assert!(camera(&h).2 > 1.5, "looking down: {:?}", camera(&h));
+    shot(&mut h, "ortho-top");
+    h.state_mut().state.selected_part = None;
+    click_at(&mut h, rect.center());
+    assert_eq!(h.state().state.selected_part.as_deref(), Some("RodBracket"));
+    // Zooming in without perspective never cuts into the model.
+    for _ in 0..3 {
+        drag_with(&mut h, egui::PointerButton::Middle, egui::Modifiers::COMMAND, to, from);
+    }
+    h.state_mut().state.selected_part = None;
+    click_at(&mut h, rect.center());
+    assert_eq!(h.state().state.selected_part.as_deref(), Some("RodBracket"), "zoomed in: {:?}", camera(&h));
+    shot(&mut h, "ortho-zoomed");
 }
 
 fn drag(h: &mut Harness<'static, App>, from: egui::Pos2, to: egui::Pos2) {

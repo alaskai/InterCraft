@@ -10,6 +10,7 @@ mod glossary;
 mod import;
 mod markers;
 mod measure;
+mod mention;
 mod menus;
 mod motion;
 mod print_panel;
@@ -801,6 +802,19 @@ impl State {
                     self.set_visible(&name, hidden);
                 }
             }
+            // Blender's numpad: 5 (or O) for no perspective, 1, 3 and 7 for front, right
+            // and top, with Ctrl for the opposite side.
+            if ui.input(|i| i.key_pressed(egui::Key::Num5) || (i.key_pressed(egui::Key::O) && !i.modifiers.command)) {
+                self.viewport.ortho = !self.viewport.ortho;
+            }
+            let ctrl = ui.input(|i| i.modifiers.command);
+            for (key, view, opposite) in [(egui::Key::Num1, "front", "back"), (egui::Key::Num3, "right", "left"), (egui::Key::Num7, "top", "bottom")] {
+                if ui.input(|i| i.key_pressed(key)) {
+                    if let Some((yaw, pitch)) = view_direction(if ctrl { opposite } else { view }) {
+                        self.viewport.look_from(yaw, pitch);
+                    }
+                }
+            }
         }
         if self.measure.active && !typing && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.measure.picks.is_empty() {
@@ -823,6 +837,10 @@ impl State {
                     }
                     if ui.selectable_label(self.viewport.show_edges, "Edges").on_hover_text("Show edges (E)").clicked() {
                         self.viewport.show_edges = !self.viewport.show_edges;
+                    }
+                    let ortho_tip = "No perspective, like a drawing (O or numpad 5). Numpad 1, 3 and 7 look from the front, right and top; Ctrl for the other side.";
+                    if ui.selectable_label(self.viewport.ortho, "Ortho").on_hover_text(ortho_tip).clicked() {
+                        self.viewport.ortho = !self.viewport.ortho;
                     }
                     let printing = self.print_check.is_some();
                     if ui.selectable_label(printing, "Print check").on_hover_text("Check the selected part for 3D printing").clicked() {
@@ -1653,6 +1671,43 @@ impl State {
     }
 
     /// Work out which mesh each part should show and upload any that changed.
+    /// Every part and group the chat can @ mention, with what the model is told about each.
+    fn mentionables(&self) -> Vec<mention::Mentionable> {
+        let Some(loaded) = &self.project else { return Vec::new() };
+        let mm = |v: f64| format!("{}", (v * 10.0).round() / 10.0);
+        let mut items: Vec<mention::Mentionable> = loaded
+            .project
+            .parts
+            .iter()
+            .map(|part| {
+                let group = part.group.clone().unwrap_or_default();
+                // The newest step that built gives the size and where the part is.
+                let report = steps(part)
+                    .iter()
+                    .filter_map(|step| self.results.get(&(part.name.clone(), step.id.to_owned())))
+                    .filter(|e| e.result.ok)
+                    .filter_map(|e| e.result.report.as_ref())
+                    .last();
+                let mut about = format!("part '{}'", part.name);
+                if !group.is_empty() {
+                    about += &format!(" in group '{group}'");
+                }
+                if let Some(r) = report {
+                    let size: Vec<String> = (0..3).map(|i| mm(r.bbox_max[i] - r.bbox_min[i])).collect();
+                    let centre: Vec<String> = (0..3).map(|i| mm((r.bbox_max[i] + r.bbox_min[i]) / 2.0)).collect();
+                    about += &format!(", {} mm, centred at ({})", size.join(" x "), centre.join(", "));
+                }
+                mention::Mentionable { name: part.name.clone(), hint: group, about }
+            })
+            .collect();
+        for group in loaded.groups() {
+            let count = loaded.project.parts.iter().filter(|p| intercraft_core::in_group(p.group.as_deref(), &group)).count();
+            let about = format!("group '{group}' ({count} parts)");
+            items.push(mention::Mentionable { name: group, hint: "group".to_owned(), about });
+        }
+        items
+    }
+
     fn sync_meshes(&mut self) {
         if let Some(error) = self.viewport.take_gpu_error() {
             self.worker_status = if self.viewport.gpu_lost() {
@@ -2704,6 +2759,10 @@ impl TabViewer for State {
                     .selected_part
                     .as_ref()
                     .map(|part| format!("Viewer note: the user has part '{part}' selected"));
+                if self.chat.wants_mentions() {
+                    let items = self.mentionables();
+                    self.chat.set_mentionables(items);
+                }
                 self.chat.ui(ui, context);
             }
             Tab::Sketch => {

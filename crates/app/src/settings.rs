@@ -59,9 +59,9 @@ impl Explain {
     /// Added to the model's instructions.
     pub fn model_note(self) -> &'static str {
         match self {
-            Explain::Beginner => "The user is new to CAD. As you work, explain each step in plain words, and briefly explain any design term (fillet, clearance, boss and so on) the first time you use it. Keep explanations short.",
-            Explain::Standard => "Explain design choices briefly as you go.",
-            Explain::Expert => "The user knows CAD. Be terse: give the numbers and decisions, and skip explanations of basic terms.",
+            Explain::Beginner => "The user is new to CAD. As you work, explain each step in plain words, and briefly explain any design term (fillet, clearance, boss and so on) the first time you use it. Keep explanations short. Give each feature its `why` and `labels` as you add it.",
+            Explain::Standard => "Explain design choices briefly as you go. Add `why` and `labels` once the user is happy with a part, in one pass, not while still trying things.",
+            Explain::Expert => "The user knows CAD. Be terse: give the numbers and decisions, and skip explanations of basic terms. Leave out `why` and `labels` unless asked.",
         }
     }
 }

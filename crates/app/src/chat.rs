@@ -196,6 +196,13 @@ pub struct ChatPanel {
     worker: Option<(Sender<Command>, Receiver<Reply>)>,
     cancel: Arc<AtomicBool>,
     busy: bool,
+    /// Parts and groups that can be @ mentioned, refreshed by the app while the input has an @.
+    mentionables: Vec<crate::mention::Mentionable>,
+    /// Which suggestion is highlighted, and the @ whose list was closed with Escape.
+    mention_pick: usize,
+    mention_closed: Option<usize>,
+    /// When the running reply was asked for.
+    busy_since: std::time::Instant,
     messages: Vec<Message>,
     markdown: egui_commonmark::CommonMarkCache,
     input: String,
@@ -239,6 +246,10 @@ impl ChatPanel {
             worker: None,
             cancel: Arc::new(AtomicBool::new(false)),
             busy: false,
+            mentionables: Vec::new(),
+            mention_pick: 0,
+            mention_closed: None,
+            busy_since: std::time::Instant::now(),
             messages: Vec::new(),
             markdown: Default::default(),
             input: String::new(),
@@ -447,6 +458,55 @@ impl ChatPanel {
         self.messages.push(Message::Assistant { model: "test-model".into(), items: vec![Item::Text(reply.to_owned())] });
     }
 
+    /// Two replies with one of everything a reply can hold, for checking the layout.
+    #[cfg(test)]
+    pub fn add_everything_for_test(&mut self) {
+        let call = |id: &str, name: &str, input: Value, result: Option<(bool, Value)>| {
+            Item::Tool(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input,
+                result,
+                answer: None,
+                other: String::new(),
+                picks: Vec::new(),
+            })
+        };
+        let markdown = "## Plan
+
+| Part | Size |
+|---|---|
+| Base | 60 x 40 |
+| Lid | 60 x 40 |
+
+```python
+part = Box(60, 40, 5)
+```
+
+- one
+- two";
+        for round in 0..2 {
+            self.messages.push(Message::User(format!("round {round}"), round == 1));
+            let question = json!({ "question": "Which size?", "options": [{ "label": "M3", "description": "small" }, { "label": "M4", "description": "" }] });
+            let many = json!({ "question": "Which parts?", "multi_select": true, "options": [{ "label": "Base" }, { "label": "Lid" }] });
+            self.messages.push(Message::Assistant {
+                model: "test-model".into(),
+                items: vec![
+                    Item::Text(markdown.into()),
+                    Item::Note("thinking about it".into()),
+                    call(&format!("a{round}"), "get_project", json!({}), Some((true, json!({ "ok": true })))),
+                    call(&format!("b{round}"), "get_project", json!({}), Some((false, json!("no such part")))),
+                    call(&format!("c{round}"), "add_feature", json!({ "part": "Base", "label": "Hole" }), None),
+                    call(&format!("d{round}"), "ask_user", question, None),
+                    call(&format!("e{round}"), "ask_user", many, None),
+                    Item::Text(markdown.into()),
+                ],
+            });
+        }
+        self.messages.push(Message::Error("Something went wrong".into()));
+        self.messages.push(Message::Notice("A notice".into()));
+    }
+
     /// The conversation as plain lines, and what the worker will be given to restore.
     #[cfg(test)]
     pub fn transcript(&self) -> (Vec<String>, Option<&Value>) {
@@ -530,8 +590,95 @@ impl ChatPanel {
     /// Feed an event to the panel as if a reply had produced it, for tests.
     #[cfg(test)]
     pub fn inject(&mut self, event: ChatEvent) {
+        if !self.busy {
+            self.busy_since = std::time::Instant::now();
+        }
         self.busy = !matches!(event, ChatEvent::Done);
         self.apply_event(event);
+    }
+
+    /// The @ word being typed and its suggestions, if the list should show.
+    fn mention_state(&self, ctx: &egui::Context, input_id: egui::Id) -> Option<(usize, usize, Vec<String>)> {
+        let state = egui::TextEdit::load_state(ctx, input_id)?;
+        let cursor: usize = state.cursor.char_range()?.primary.index.into();
+        let (at, typed) = crate::mention::typing(&self.input, cursor)?;
+        if self.mention_closed == Some(at) {
+            return None;
+        }
+        let names: Vec<String> =
+            crate::mention::suggest(&self.mentionables, &typed).iter().map(|m| m.name.clone()).collect();
+        (!names.is_empty()).then_some((at, cursor, names))
+    }
+
+    /// Arrow keys, Tab, Enter and Escape while the list is open. Returns a name picked
+    /// with the keyboard.
+    fn mention_keys(&mut self, ui: &egui::Ui, input_id: egui::Id, focused: bool) -> Option<String> {
+        let (at, _, names) = self.mention_state(ui.ctx(), input_id).filter(|_| focused)?;
+        self.mention_pick = self.mention_pick.min(names.len() - 1);
+        let key = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        if key(egui::Key::ArrowDown) {
+            self.mention_pick = (self.mention_pick + 1) % names.len();
+        }
+        if key(egui::Key::ArrowUp) {
+            self.mention_pick = (self.mention_pick + names.len() - 1) % names.len();
+        }
+        if key(egui::Key::Escape) {
+            self.mention_closed = Some(at);
+            return None;
+        }
+        (key(egui::Key::Tab) || key(egui::Key::Enter)).then(|| names[self.mention_pick].clone())
+    }
+
+    /// The suggestion list above the input box. Returns a name that was clicked.
+    fn mention_list(&mut self, ui: &egui::Ui, input_id: egui::Id, input: egui::Rect) -> Option<String> {
+        let (_, _, names) = self.mention_state(ui.ctx(), input_id)?;
+        let mut clicked = None;
+        egui::Area::new(input_id.with("mentions"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(input.left_top())
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(input.width().min(320.0));
+                    for (i, name) in names.iter().enumerate() {
+                        let hint = self.mentionables.iter().find(|m| &m.name == name).map(|m| m.hint.clone());
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(i == self.mention_pick, name.as_str()).clicked() {
+                                clicked = Some(name.clone());
+                            }
+                            ui.weak(hint.unwrap_or_default());
+                        });
+                    }
+                });
+            });
+        clicked
+    }
+
+    /// Put the picked name in place of the @ word and keep typing after it.
+    fn pick_mention(&mut self, ctx: &egui::Context, input_id: egui::Id, name: &str) {
+        let Some((at, cursor, _)) = self.mention_state(ctx, input_id) else { return };
+        let (text, after) = crate::mention::insert(&self.input, at, cursor, name);
+        self.input = text;
+        self.mention_pick = 0;
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, input_id) {
+            let place = egui::text::CCursor::new(after);
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(place)));
+            state.store(ctx, input_id);
+        }
+        ctx.memory_mut(|m| m.request_focus(input_id));
+    }
+
+    /// What the running reply is doing now, from its newest item.
+    pub fn doing(&self) -> String {
+        let last = match self.messages.last() {
+            Some(Message::Assistant { items, .. }) => items.last(),
+            _ => None,
+        };
+        match last {
+            Some(Item::Tool(call)) if call.result.is_none() => format!("Running {}", call.name),
+            Some(Item::Text(_)) => "Writing".to_owned(),
+            _ => "Thinking".to_owned(),
+        }
     }
 
     /// Whether a question can be sent right now: a provider is set up and no reply is running.
@@ -591,7 +738,26 @@ impl ChatPanel {
             return;
         }
         self.input.clear();
+        // What the user mentioned goes along, so the model needn't look it up.
+        let context = match (context, crate::mention::note(&text, &self.mentionables)) {
+            (Some(c), Some(n)) => Some(format!("{c}. {n}")),
+            (c, n) => c.or(n),
+        };
         self.send_text(text, context);
+    }
+
+    #[cfg(test)]
+    pub fn input_text(&self) -> &str {
+        &self.input
+    }
+
+    /// Whether the input has an @ in it, so the app should supply what can be mentioned.
+    pub fn wants_mentions(&self) -> bool {
+        self.input.contains('@')
+    }
+
+    pub fn set_mentionables(&mut self, items: Vec<crate::mention::Mentionable>) {
+        self.mentionables = items;
     }
 
     fn send_text(&mut self, text: String, context: Option<String>) {
@@ -614,6 +780,7 @@ impl ChatPanel {
         }
         self.cancel.store(false, Ordering::Relaxed);
         self.busy = true;
+        self.busy_since = std::time::Instant::now();
         self.reply_cost = 0.0;
         let _ = self.worker().send(Command::Send { text: full, images });
     }
@@ -742,22 +909,32 @@ impl ChatPanel {
             ui.add_space(4.0);
             // Take Enter before the text box sees it, but only while the box has focus.
             let input_id = ui.make_persistent_id("chat_input_box");
-            let enter = ui.memory(|m| m.has_focus(input_id))
+            let focused = ui.memory(|m| m.has_focus(input_id));
+            // An @ being typed opens a list of parts; its keys come before the text box's.
+            let picked = self.mention_keys(ui, input_id, focused);
+            let enter = focused
                 && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            ui.add(
+            let input = ui.add(
                 egui::TextEdit::multiline(&mut self.input)
                     .id(input_id)
-                    .hint_text("Describe a part or a change. Enter sends, Shift+Enter for a new line.")
+                    .hint_text("Describe a part or a change. Type @ to name a part. Enter sends, Shift+Enter for a new line.")
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
                     .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
             );
+            // Named for screen readers and the UI tests.
+            input.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Chat message"));
+            let clicked = self.mention_list(ui, input_id, input.rect);
+            if let Some(name) = picked.or(clicked) {
+                self.pick_mention(ui.ctx(), input_id, &name);
+            }
             ui.horizontal(|ui| {
                 if self.busy {
                     ui.spinner();
                     if ui.button("Stop").clicked() {
                         self.cancel.store(true, Ordering::Relaxed);
                     }
+                    ui.weak(format!("{}… {} s", self.doing(), self.busy_since.elapsed().as_secs()));
                 } else {
                     let can_send = (!self.input.trim().is_empty() || self.sketch.is_some()) && self.ready();
                     if ui.add_enabled(can_send, egui::Button::new("Send")).clicked() || (enter && can_send) {
@@ -818,7 +995,11 @@ impl ChatPanel {
                     !self.busy && !self.messages[i + 1..].iter().any(|m| matches!(m, Message::User(..)))
                 });
                 for (i, message) in self.messages.iter_mut().enumerate() {
-                    answered |= message_ui(ui, message, &mut self.markdown, open == Some(i), explain);
+                    // Each message gets its own id scope: Markdown tables are grids with a
+                    // fixed id, and two in one scope clash (egui draws red boxes over them).
+                    ui.push_id(i, |ui| {
+                        answered |= message_ui(ui, message, &mut self.markdown, open == Some(i), explain);
+                    });
                     ui.add_space(6.0);
                 }
             });
@@ -1190,10 +1371,10 @@ fn message_ui(
             if !model.is_empty() {
                 ui.weak(model.as_str());
             }
-            for item in items.iter_mut() {
+            for (j, item) in items.iter_mut().enumerate() {
                 match item {
                     Item::Text(text) => {
-                        egui_commonmark::CommonMarkViewer::new().show(ui, markdown, text.trim());
+                        ui.push_id(j, |ui| egui_commonmark::CommonMarkViewer::new().show(ui, markdown, text.trim()));
                     }
                     Item::Note(text) => {
                         ui.label(egui::RichText::new(text.trim()).italics().weak());

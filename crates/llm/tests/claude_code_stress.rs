@@ -73,6 +73,9 @@ fn session_is_locked_down() {
     assert_eq!(flags["allowed"], "mcp__intercraft");
     assert_eq!(flags["permission"], "dontAsk");
     assert_eq!(flags["setting_sources"], "project");
+    // Thinking summaries are asked for, so the panel can show them while it waits.
+    let settings: serde_json::Value = serde_json::from_str(flags["settings"].as_str().unwrap()).unwrap();
+    assert_eq!(settings["showThinkingSummaries"], true);
     assert_eq!(flags["mcp_config_ok"], true);
     assert_eq!(flags["api_key_in_env"], false, "the API key leaked into Claude Code's environment");
 }

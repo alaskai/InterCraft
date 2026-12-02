@@ -74,7 +74,7 @@ impl FitCheck {
         let pairs = data["pairs"].as_array().map(Vec::as_slice).unwrap_or_default();
         let clashes = pairs.iter().filter(|p| p["status"] == "overlap").count();
         if clashes == 0 {
-            ui.colored_label(egui::Color32::from_rgb(70, 170, 90), "No clashes");
+            ui.colored_label(crate::settings::good_color(ui.visuals()), "No clashes");
         } else {
             let text = if clashes == 1 { "1 clash".to_owned() } else { format!("{clashes} clashes") };
             ui.colored_label(ui.visuals().error_fg_color, format!("{text}, shown in red"));

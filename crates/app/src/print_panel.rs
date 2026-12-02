@@ -83,7 +83,7 @@ impl PrintCheck {
         let mut action = None;
         let problems = data["problems"].as_array().map(Vec::as_slice).unwrap_or_default();
         if problems.is_empty() {
-            ui.colored_label(egui::Color32::from_rgb(70, 170, 90), "Ready to print: no thin walls, tiny holes or unsupported overhangs.");
+            ui.colored_label(crate::settings::good_color(ui.visuals()), "Ready to print: no thin walls, tiny holes or unsupported overhangs.");
         }
         egui::ScrollArea::vertical().id_salt("print results").max_height(150.0).show(ui, |ui| {
             for (i, problem) in problems.iter().enumerate() {

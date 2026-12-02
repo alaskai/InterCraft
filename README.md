@@ -92,6 +92,7 @@ New projects go in `Documents\InterCraft Projects` unless you pick another folde
 | No perspective (orthographic) | O, numpad 5, or the Ortho button |
 | Look from the front, right or top | Numpad 1, 3 or 7 (Ctrl for the back, left or bottom) |
 | Point the chat at a face, edge or corner | Alt + click (hold Alt to see what it will pick) |
+| Menu for the part under the pointer | Right click (without dragging): select, ask about this, add a pin, measure from here, hide, show only this. On empty space: fit, orthographic, show all |
 | Fit to view | Double click, or F |
 | Measure | M, or the Measure button (Esc clears) |
 | Show or hide edges | E |
@@ -206,6 +207,10 @@ There are four ways in. All use the same tools, so the model behaves the same ei
    - **Claude Code (your subscription).** Needs Claude Code installed and signed in (run `claude` once in a terminal). InterCraft starts your own Claude Code in the background and shows its replies here. Pick a model or keep your Claude Code default.
    - **OpenAI-compatible server.** Set the server address (Pick lists OpenAI, OpenRouter, Ollama and LM Studio), type the model's id on that server, and save a key if the server needs one. Each server has its own saved key, so a key is never sent to a server it wasn't saved for. The address must be HTTPS unless the server runs on this computer. Tick "This model can read images" only for models that can, since that is what lets them use `view_model`. Small local models often struggle with tool calls, so expect better results from larger ones.
 3. Describe the part. Enter sends, Shift+Enter starts a new line, Stop ends the reply.
+
+**Pins** are short notes you stick on the model ("needs room for the cable here"). Right click a part and choose Add a pin here. A pin is a numbered dot that moves with its part; hover to read it, click to change or delete it. Pins are saved in `pins.json` in the project folder (not part of undo), and `get_project` gives them to the model with where they sit, so it treats them like the brief.
+
+**Next steps.** The model ends a finished reply with up to three short suggestions ("Add M4 mounting holes", "Run print check"). They show as buttons under the newest reply; click one to send it.
 
 When the model (or anything outside the app, such as a Claude Code terminal or a text editor) changes the project, the parts it changed keep an orange outline of how they were, drawn through the model so a change hidden inside a part still shows. A small panel says how many parts changed: Keep clears the outline, Undo all goes back to before the changes, and Hide outline hides it for a moment. Deleted parts stay as an outline too. The outline is only in your view, never in the pictures the model takes.
 

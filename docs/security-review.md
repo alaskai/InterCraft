@@ -142,6 +142,8 @@ A fake `claude` binary in `claude_code_stress.rs` checks every one of these flag
 
 12. **The build cache is shared and trusted.** To keep big projects quick, the worker keeps meshes (`.icm`), shape facts (`.facts.json`) and a fast copy of each imported STEP file (`.brep1.brep`) in `%TEMP%\intercraft-cache`, named by a hash of what made them. A file found there is used without being rebuilt, so a program that can write to the user's temp folder could swap in a different shape or mesh. That needs local access already, like item 5, and the BREP copy is read by the same OpenCascade code as item 7. The cache never shrinks on its own (see R-06 in the test plan). Low impact.
 
+13. **Pins come with a shared project.** `pins.json` holds notes the user stuck on the model, and `get_project` passes them to the model, so a shared project's pins can try to steer it, the same as labels and the brief (item 3). The file is ignored if it is over 256 KB or isn't valid; each note must be 1 to 300 characters with a real position, at most 200 pins are read, and the model has no tool to write them.
+
 ## Checks you can repeat
 
 ```powershell

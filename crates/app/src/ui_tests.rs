@@ -933,6 +933,100 @@ fn a_pin_note_survives_a_failed_save_and_a_right_click() {
 }
 
 #[test]
+fn failures_show_where_you_work_and_deletes_offer_undo() {
+    let _one = one_at_a_time();
+    let project = example_project("alerts");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    h.state_mut().state.go_to(999_999);
+    h.run_steps(8);
+    assert!(h.state().state.alert.as_ref().is_some_and(|a| a.undo.is_none() && a.text.contains("Couldn't go back")), "it stays");
+    click(&mut h, "Dismiss");
+    assert!(h.state().state.alert.is_none());
+
+    h.state_mut().state.delete_part("RodBracket");
+    h.run_steps(3);
+    let parts = |app: &App| app.state.project.as_ref().map_or(0, |p| p.project.parts.len());
+    assert_eq!(parts(h.state()), 0);
+    click(&mut h, "Undo delete");
+    wait_until(&mut h, "the part to come back", |app| built(app) && parts(app) == 1);
+    assert!(h.state().state.alert.is_none());
+}
+
+#[test]
+fn pins_are_listed_faded_behind_the_model_and_a_deleted_one_comes_back() {
+    let _one = one_at_a_time();
+    let project = example_project("pin-list");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    h.run_steps(2);
+    let viewport = &h.state().state.viewport;
+    let hit = viewport.pick(viewport.camera().4.expect("drawn").center()).expect("a part in the middle");
+    assert!(!viewport.occluded(hit.pos), "a point on the near face is in sight");
+    let behind = viewport.beyond(hit.pos, 5.0);
+    assert!(viewport.occluded(behind), "a point inside the part is not");
+
+    let pin = |at: [f32; 3], note: &str| intercraft_core::pins::Pin { part: "RodBracket".into(), at: at.map(f64::from), note: note.into() };
+    intercraft_core::pins::save(&project, &[pin(hit.pos, "near side"), pin(behind, "far side")]).unwrap();
+    h.state_mut().state.reload_project();
+    for _ in 0..8 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(h.state().state.pins_behind, [false, true]);
+
+    // The list is another way in, and a delete can be taken back.
+    click(&mut h, "1. near side");
+    h.run_steps(2);
+    assert_eq!(h.state().state.pin_edit.as_ref().and_then(|e| e.index), Some(0));
+    click(&mut h, "Delete");
+    h.run_steps(2);
+    assert_eq!(h.state().state.pins.len(), 1);
+    click(&mut h, "Undo delete");
+    h.run_steps(2);
+    let notes: Vec<&str> = h.state().state.pins.iter().map(|p| p.note.as_str()).collect();
+    assert_eq!(notes, ["near side", "far side"]);
+    assert_eq!(intercraft_core::pins::load(&project).len(), 2);
+}
+
+#[test]
+fn a_failed_reply_can_be_asked_for_again() {
+    let _one = one_at_a_time();
+    let project = example_project("try-again");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    // Nothing listens on this port, so the reply fails.
+    h.state_mut().state.chat.use_server("http://127.0.0.1:9/v1", "test-model");
+    assert!(h.state_mut().state.chat.ask("make a plate"));
+    let count = |app: &App, what: &str| app.state.chat.transcript().0.iter().filter(|l| l.starts_with(what)).count();
+    wait_until(&mut h, "the failure", |app| count(app, "error:") == 1 && !app.state.chat.busy());
+    click(&mut h, "Try again");
+    wait_until(&mut h, "the second failure", |app| count(app, "error:") == 2 && !app.state.chat.busy());
+    assert_eq!(count(h.state(), "user:"), 1, "{:?}", h.state().state.chat.transcript().0);
+}
+
+#[test]
+fn separating_an_assembly_cant_be_closed_halfway() {
+    let _one = one_at_a_time();
+    let project = example_project("split-closing");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/tests/fixtures/kit.step");
+    let bodies = [("A".to_owned(), Vec::new()), ("B".to_owned(), Vec::new())];
+    let split = h.state().state.project.as_ref().unwrap().plan_split_import_nested(&kit, &bodies).unwrap();
+    h.state_mut().state.import = Some(import::Import { file: kit.clone(), stage: import::Stage::Splitting(999_999, split, 0) });
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Separating the parts").is_some());
+    assert!(h.query_by_label("Close window").is_none(), "no way to abandon it halfway");
+
+    // While the file is only being read, it can be cancelled.
+    h.state_mut().state.import = Some(import::Import { file: kit, stage: import::Stage::Reading(999_998) });
+    h.run_steps(3);
+    click(&mut h, "Cancel");
+    assert!(h.state().state.import.is_none());
+}
+
+#[test]
 fn opening_a_folder_finds_its_project_or_offers_to_make_one() {
     let _one = one_at_a_time();
     let project = example_project("open-folder");

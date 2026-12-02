@@ -84,6 +84,26 @@ pub fn note(text: &str, items: &[Mentionable]) -> Option<String> {
     Some(format!("Mentioned: {}", lines.join("; ")))
 }
 
+/// A face, edge or corner the user Alt-clicked, from the worker's description of it.
+/// Named like `Bracket.face12`, numbered as inspect_part and measure number them.
+pub fn reference(part: &str, facts: &serde_json::Value) -> Option<Mentionable> {
+    let index = facts["index"].as_u64()?;
+    let kind = match facts["kind"].as_str()? {
+        "vertex" => "corner",
+        other => other,
+    };
+    let mut details = facts.clone();
+    if let Some(map) = details.as_object_mut() {
+        map.remove("kind");
+        map.remove("index");
+    }
+    let name = format!("{part}.{kind}{index}");
+    let about = format!(
+        "{kind} {index} of part '{part}' (numbered as inspect_part and measure number them), in assembly mm: {details}"
+    );
+    Some(Mentionable { name, hint: format!("{kind} you pointed at"), about })
+}
+
 fn mentions(text: &str, name: &str) -> bool {
     let token = token(name);
     text.match_indices(&token).any(|(i, _)| {
@@ -127,6 +147,21 @@ mod tests {
     fn picking_replaces_the_typed_word() {
         assert_eq!(insert("move @ba up", 5, 8, "Base"), ("move @Base up".into(), 10));
         assert_eq!(insert("@", 0, 1, "Top lid"), ("@\"Top lid\" ".into(), 11));
+    }
+
+    #[test]
+    fn a_clicked_face_becomes_a_named_reference() {
+        let facts = serde_json::json!({ "kind": "face", "index": 12, "type": "plane", "normal": [0, 0, 1], "centre": [1, 2, 3] });
+        let made = reference("Bracket", &facts).unwrap();
+        assert_eq!(made.name, "Bracket.face12");
+        assert!(made.about.starts_with("face 12 of part 'Bracket'"), "{}", made.about);
+        assert!(made.about.contains("\"normal\":[0,0,1]") && !made.about.contains("\"index\""), "{}", made.about);
+        let corner = reference("Bracket", &serde_json::json!({ "kind": "vertex", "index": 3, "position": [0, 0, 0] })).unwrap();
+        assert_eq!(corner.name, "Bracket.corner3");
+        // Mentioning the reference doesn't also count as a separate part called "Bracket.face1".
+        let items = [made.clone()];
+        assert!(note("fillet @Bracket.face12 please", &items).unwrap().contains("face 12"));
+        assert_eq!(note("fillet @Bracket.face1 please", &items), None);
     }
 
     #[test]

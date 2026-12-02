@@ -198,6 +198,10 @@ pub struct ChatPanel {
     busy: bool,
     /// Parts and groups that can be @ mentioned, refreshed by the app while the input has an @.
     mentionables: Vec<crate::mention::Mentionable>,
+    /// Faces, edges and corners the user Alt-clicked in this chat.
+    references: Vec<crate::mention::Mentionable>,
+    /// Put the cursor at the end of the input and focus it on the next frame.
+    focus_end: bool,
     /// Which suggestion is highlighted, and the @ whose list was closed with Escape.
     mention_pick: usize,
     mention_closed: Option<usize>,
@@ -247,6 +251,8 @@ impl ChatPanel {
             cancel: Arc::new(AtomicBool::new(false)),
             busy: false,
             mentionables: Vec::new(),
+            references: Vec::new(),
+            focus_end: false,
             mention_pick: 0,
             mention_closed: None,
             busy_since: std::time::Instant::now(),
@@ -739,7 +745,8 @@ part = Box(60, 40, 5)
         }
         self.input.clear();
         // What the user mentioned goes along, so the model needn't look it up.
-        let context = match (context, crate::mention::note(&text, &self.mentionables)) {
+        let known: Vec<_> = self.mentionables.iter().chain(&self.references).cloned().collect();
+        let context = match (context, crate::mention::note(&text, &known)) {
             (Some(c), Some(n)) => Some(format!("{c}. {n}")),
             (c, n) => c.or(n),
         };
@@ -751,6 +758,13 @@ part = Box(60, 40, 5)
         &self.input
     }
 
+    /// What would go to the model about the mentions in the current input.
+    #[cfg(test)]
+    pub fn mention_note(&self) -> Option<String> {
+        let known: Vec<_> = self.mentionables.iter().chain(&self.references).cloned().collect();
+        crate::mention::note(&self.input, &known)
+    }
+
     /// Whether the input has an @ in it, so the app should supply what can be mentioned.
     pub fn wants_mentions(&self) -> bool {
         self.input.contains('@')
@@ -758,6 +772,20 @@ part = Box(60, 40, 5)
 
     pub fn set_mentionables(&mut self, items: Vec<crate::mention::Mentionable>) {
         self.mentionables = items;
+    }
+
+    /// Put a reference to what the user Alt-clicked into the message being written.
+    pub fn add_reference(&mut self, item: crate::mention::Mentionable) {
+        let token = crate::mention::token(&item.name);
+        if !self.input.is_empty() && !self.input.ends_with(char::is_whitespace) {
+            self.input.push(' ');
+        }
+        self.input.push_str(&token);
+        self.input.push(' ');
+        self.references.retain(|r| r.name != item.name);
+        self.references.push(item);
+        // Keep typing after it, next time the box is drawn.
+        self.focus_end = true;
     }
 
     fn send_text(&mut self, text: String, context: Option<String>) {
@@ -909,6 +937,14 @@ part = Box(60, 40, 5)
             ui.add_space(4.0);
             // Take Enter before the text box sees it, but only while the box has focus.
             let input_id = ui.make_persistent_id("chat_input_box");
+            if std::mem::take(&mut self.focus_end) {
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), input_id) {
+                    let end = egui::text::CCursor::new(self.input.chars().count());
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    state.store(ui.ctx(), input_id);
+                }
+                ui.memory_mut(|m| m.request_focus(input_id));
+            }
             let focused = ui.memory(|m| m.has_focus(input_id));
             // An @ being typed opens a list of parts; its keys come before the text box's.
             let picked = self.mention_keys(ui, input_id, focused);
@@ -943,6 +979,7 @@ part = Box(60, 40, 5)
                 }
                 if ui.add_enabled(!self.busy, egui::Button::new("New chat")).clicked() {
                     self.messages.clear();
+                    self.references.clear();
                     self.usage = Usage::default();
                     (self.reply_cost, self.chat_cost, self.cost_known) = (0.0, 0.0, false);
                     (self.sessions, self.restore) = (Value::Null, None);

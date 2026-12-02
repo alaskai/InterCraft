@@ -139,6 +139,8 @@ struct State {
     toolbar: egui::Rect,
     /// The app itself is saving a change, so it needs no caption.
     own_edit: bool,
+    /// An Alt-click on the model waiting for the worker to say what was hit: (request, part).
+    reference: Option<(u64, String)>,
     hidden: HashSet<String>,
     /// Undo history of the open project, refreshed on every reload.
     history: HistoryInfo,
@@ -216,6 +218,7 @@ impl App {
             motion: motion::Motion::default(),
             toolbar: egui::Rect::NOTHING,
             own_edit: false,
+            reference: None,
             hidden: HashSet::new(),
             history: HistoryInfo::default(),
             param_drag: None,
@@ -878,6 +881,17 @@ impl State {
         let print = self.print_panel(ui, rect);
         self.motion_panel(ui, rect, print, fit);
         self.caption_ui(ui, rect);
+
+        // Alt + click points the chat at a face, edge or corner; Alt alone shows which.
+        if !self.measure.active && ui.input(|i| i.modifiers.alt) {
+            if let Some(hit) = input.hover.and_then(|p| self.viewport.pick(p)) {
+                self.viewport.draw_hit(&ui.painter_at(rect), &hit, egui::Color32::from_rgb(120, 200, 255));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if let Some(hit) = input.clicked.and_then(|p| self.viewport.pick(p)) {
+                self.request_reference(hit);
+            }
+        }
 
         if !self.measure.active {
             return;
@@ -1606,6 +1620,17 @@ impl State {
                         import.progress(id);
                     }
                 }
+                GeoEvent::Info { id, data } if self.reference.as_ref().is_some_and(|(r, _)| *r == id) => {
+                    let (_, part) = self.reference.take().unwrap_or_default();
+                    if let Some(item) = mention::reference(&part, &data) {
+                        self.worker_status = format!("Added {} to the chat message.", item.name);
+                        self.chat.add_reference(item);
+                    }
+                }
+                GeoEvent::Error { id: Some(id), error } if self.reference.as_ref().is_some_and(|(r, _)| *r == id) => {
+                    self.reference = None;
+                    self.worker_status = format!("Couldn't look that up: {error}");
+                }
                 GeoEvent::Info { id, data } => {
                     if let Some(check) = self.print_check.as_mut().filter(|c| c.waiting_for(id)) {
                         check.result(Ok(data));
@@ -1671,6 +1696,21 @@ impl State {
     }
 
     /// Work out which mesh each part should show and upload any that changed.
+    /// Ask the worker what an Alt-click hit, for a reference in the chat.
+    fn request_reference(&mut self, hit: viewport::Hit) {
+        let Some(key) = self.shown.get(&hit.part).and_then(|p| Mesh::key_of(p)) else { return };
+        let (kind, index, point) = match hit.target {
+            viewport::Target::Corner(i) => ("vertex", Some(i), None),
+            viewport::Target::Edge(i) => ("edge", Some(i), None),
+            viewport::Target::Surface => ("face_at", None, Some(hit.pos)),
+        };
+        match self.worker.as_mut().map(|w| w.request_reference(&key, kind, index, point)) {
+            Some(Ok(id)) => self.reference = Some((id, hit.part)),
+            Some(Err(e)) => self.worker_status = format!("Couldn't look that up: {e:#}"),
+            None => self.worker_status = "Pointing at the model needs the geometry worker, which isn't running.".to_owned(),
+        }
+    }
+
     /// Every part and group the chat can @ mention, with what the model is told about each.
     fn mentionables(&self) -> Vec<mention::Mentionable> {
         let Some(loaded) = &self.project else { return Vec::new() };

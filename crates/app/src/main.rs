@@ -124,6 +124,24 @@ impl Tool {
 /// A view narrower than this has room for only one tool panel at a time.
 const NARROW_VIEW: f32 = 640.0;
 
+/// How long a delete can be undone from the message over the view.
+const UNDO_SHOWN: Duration = Duration::from_secs(12);
+
+/// Something to see where the user is working: a failure, which stays until it is
+/// dismissed, or a delete that can be taken back for a little while.
+struct Alert {
+    text: String,
+    undo: Option<Undo>,
+    since: Instant,
+}
+
+enum Undo {
+    /// Undo the latest change, offered only while it is still that one.
+    Change(u64),
+    /// Put a deleted pin back where it was in the list. Pins aren't in the history.
+    Pin(usize, intercraft_core::pins::Pin),
+}
+
 /// A pin note being written (no index) or changed.
 struct PinEdit {
     index: Option<usize>,
@@ -145,6 +163,9 @@ impl PinEdit {
         self.note.trim() != self.original.trim()
     }
 }
+
+/// Everything that changes whether a pin is hidden.
+type PinView = (Option<[f32; 16]>, Option<u64>, usize, usize);
 
 struct State {
     project_dir: PathBuf,
@@ -193,6 +214,11 @@ struct State {
     tool_focus: Tool,
     /// Where the caption over the view was drawn, if it showed.
     caption_rect: Option<egui::Rect>,
+    /// The failure or undoable delete shown over the view.
+    alert: Option<Alert>,
+    /// Which pins the model hides from the camera, and for what view that was worked out.
+    pins_behind: Vec<bool>,
+    pins_checked: Option<(Instant, PinView)>,
     /// The user's notes stuck on the model (pins.json).
     pins: Vec<intercraft_core::pins::Pin>,
     /// The right-click menu: where it opened, what was under the pointer, and whether
@@ -282,6 +308,9 @@ impl App {
             review_before: Default::default(),
             tool_focus: Tool::Fit,
             caption_rect: None,
+            alert: None,
+            pins_behind: Vec::new(),
+            pins_checked: None,
             pins: Vec::new(),
             menu: None,
             pin_edit: None,
@@ -321,7 +350,7 @@ impl App {
     pub(crate) fn open(&mut self, dir: PathBuf) {
         match self.state.open_project(dir) {
             Ok(()) => self.title_dirty = true,
-            Err(e) => self.state.worker_status = format!("Couldn't open that project: {e:#}"),
+            Err(e) => self.state.fail(format!("Couldn't open that project: {e:#}")),
         }
     }
 
@@ -432,6 +461,8 @@ impl State {
         self.poses.clear();
         self.mesh_pose.clear();
         self.end_review();
+        self.alert = None;
+        self.pins_checked = None;
         self.menu = None;
         self.pin_edit = None;
         // Nothing from the old project may stay on screen: its checks, overlays,
@@ -586,13 +617,13 @@ impl State {
                 self.selected_part = Some(name);
                 self.selected_step = None;
             }
-            Err(e) => self.worker_status = format!("Import failed: {e:#}"),
+            Err(e) => self.fail(format!("Import failed: {e:#}")),
         }
     }
 
     fn set_part_kind(&mut self, name: &str, kind: PartKind) {
         if let Err(e) = self.edit_project(|p| p.set_kind(name, kind).and_then(|()| p.save())) {
-            self.worker_status = format!("Couldn't change '{name}': {e:#}");
+            self.fail(format!("Couldn't change '{name}': {e:#}"));
         }
     }
 
@@ -600,16 +631,16 @@ impl State {
         match self.edit_project(|p| p.remove_part(name).and_then(|()| p.save())) {
             Ok(()) => {
                 self.hidden.remove(name);
-                self.worker_status = format!("Deleted '{name}'. Ctrl+Z brings it back.");
+                self.deleted(format!("Deleted '{name}'."));
             }
-            Err(e) => self.worker_status = format!("Couldn't delete '{name}': {e:#}"),
+            Err(e) => self.fail(format!("Couldn't delete '{name}': {e:#}")),
         }
     }
 
     fn delete_step(&mut self, part: &str, id: &str) {
         match self.edit_project(|p| p.delete_feature(part, id).and_then(|()| p.save())) {
-            Ok(()) => self.worker_status = format!("Deleted a step from '{part}'. Ctrl+Z brings it back."),
-            Err(e) => self.worker_status = format!("Couldn't delete that step: {e:#}"),
+            Ok(()) => self.deleted(format!("Deleted a step from '{part}'.")),
+            Err(e) => self.fail(format!("Couldn't delete that step: {e:#}")),
         }
     }
 
@@ -630,7 +661,7 @@ impl State {
     /// Jump to a point in the history (Edit > History).
     pub(crate) fn go_to(&mut self, number: u64) {
         if let Err(e) = self.edit_project(|p| p.go_to(number)) {
-            self.worker_status = format!("Couldn't go back: {e:#}");
+            self.fail(format!("Couldn't go back: {e:#}"));
         } else if let Some(entry) = self.history.entries.iter().find(|e| e.number == number) {
             self.worker_status = format!("Went to: {}", entry.label);
         }
@@ -682,7 +713,7 @@ impl State {
         });
         match result {
             Ok(()) => self.worker_status = format!("Set {name} = {shown}. Ctrl+Z undoes it."),
-            Err(e) => self.worker_status = format!("Couldn't change {name}: {e:#}"),
+            Err(e) => self.fail(format!("Couldn't change {name}: {e:#}")),
         }
     }
 
@@ -710,7 +741,7 @@ impl State {
                 self.selected_part = Some(copy);
                 self.selected_step = None;
             }
-            Err(e) => self.worker_status = format!("Couldn't copy '{name}': {e:#}"),
+            Err(e) => self.fail(format!("Couldn't copy '{name}': {e:#}")),
         }
     }
 
@@ -735,7 +766,7 @@ impl State {
         });
         match result {
             Ok(()) => self.worker_status = "Moved the step. Ctrl+Z undoes it.".to_owned(),
-            Err(e) => self.worker_status = format!("Couldn't move that step: {e:#}"),
+            Err(e) => self.fail(format!("Couldn't move that step: {e:#}")),
         }
     }
 
@@ -748,7 +779,7 @@ impl State {
                 self.code_draft = None;
                 self.worker_status = "Applied the code. Ctrl+Z undoes it.".to_owned();
             }
-            Err(e) => self.worker_status = format!("Couldn't apply the code: {e:#}"),
+            Err(e) => self.fail(format!("Couldn't apply the code: {e:#}")),
         }
     }
 
@@ -963,6 +994,7 @@ impl State {
         self.caption_ui(ui, rect, right);
         self.review_panel(ui, rect, right);
         self.pins_ui(ui, rect);
+        self.alert_ui(ui, rect, right);
         if let Some(pos) = input.context {
             self.menu = Some((pos, self.viewport.pick(pos), true));
             // A note being written is never thrown away by opening the menu.
@@ -1103,7 +1135,7 @@ impl State {
                     self.brief_draft = None;
                     self.worker_status = "Saved the brief. Ctrl+Z undoes it.".to_owned();
                 }
-                Err(e) => self.worker_status = format!("Couldn't save the brief: {e:#}"),
+                Err(e) => self.fail(format!("Couldn't save the brief: {e:#}")),
             }
         }
     }
@@ -1136,7 +1168,7 @@ impl State {
                 self.sketch.set_backdrop(ctx, &view, &pixels.pixels, viewport::SHOT_SIZE, centre, half);
                 self.worker_status = format!("Drawing over the {view} view, at true scale.");
             }
-            (_, Err(e)) => self.worker_status = format!("Couldn't draw over the {view} view: {e:#}"),
+            (_, Err(e)) => self.fail(format!("Couldn't draw over the {view} view: {e:#}")),
             (None, _) => self.worker_status = "There is no built part to draw over yet.".to_owned(),
         }
     }
@@ -1297,7 +1329,7 @@ impl State {
         let edit = intercraft_core::JointEdit { at: Some(value), ..Default::default() };
         match self.edit_project(|p| p.edit_joint(name, edit).and_then(|()| p.save())) {
             Ok(()) => self.worker_status = format!("Moved {name} to {}{unit}. Ctrl+Z undoes it.", measure::mm(value)),
-            Err(e) => self.worker_status = format!("Couldn't move {name}: {e:#}"),
+            Err(e) => self.fail(format!("Couldn't move {name}: {e:#}")),
         }
     }
 
@@ -1499,7 +1531,7 @@ impl State {
     /// Write parts to the project's exports folder, using the viewer's own worker.
     fn export(&mut self, parts: &[String], format: ExportFormat) {
         let (Some(loaded), Some(worker)) = (&self.project, &mut self.worker) else {
-            self.worker_status = "Export needs the geometry worker, which isn't running.".to_owned();
+            self.fail("Export needs the geometry worker, which isn't running.".to_owned());
             return;
         };
         let dir = loaded.dir.join("exports");
@@ -1507,16 +1539,20 @@ impl State {
         if self.exports_pending == 0 {
             self.exported.clear();
         }
+        let mut failed = None;
         for name in parts {
             let Ok(part) = loaded.part(name) else { continue };
             let request = intercraft_tools::rest_request(&loaded.dir, part);
             match worker.request_export(request, format, &dir.join(format!("{}.{ext}", part.name))) {
                 Ok(()) => self.exports_pending += 1,
-                Err(e) => self.worker_status = format!("Export failed: {e:#}"),
+                Err(e) => failed = Some(format!("Export failed: {e:#}")),
             }
         }
         if self.exports_pending > 0 {
             self.worker_status = format!("Exporting {}...", plural(self.exports_pending, "file"));
+        }
+        if let Some(text) = failed {
+            self.fail(text);
         }
     }
 
@@ -1583,6 +1619,7 @@ impl State {
         for entry in self.results.values_mut() {
             entry.stale = true;
         }
+        let mut failed = None;
         for part in &loaded.project.parts {
             // Stopped the worker twice: leave it, so the rest of the model still builds.
             if self.crashed.get(&part.name).is_some_and(|n| *n >= 2) {
@@ -1594,8 +1631,11 @@ impl State {
                     self.sent.push_back(part.name.clone());
                     self.building.insert(part.name.clone());
                 }
-                Err(e) => self.worker_status = format!("Worker error: {e:#}"),
+                Err(e) => failed = Some(format!("Worker error: {e:#}")),
             }
+        }
+        if let Some(text) = failed {
+            self.fail(text);
         }
     }
 
@@ -1738,7 +1778,7 @@ impl State {
                 }
                 GeoEvent::Error { id: Some(id), error } if self.reference.as_ref().is_some_and(|(r, _)| *r == id) => {
                     self.reference = None;
-                    self.worker_status = format!("Couldn't look that up: {error}");
+                    self.fail(format!("Couldn't look that up: {error}"));
                 }
                 GeoEvent::Info { id, data } => {
                     if let Some(check) = self.print_check.as_mut().filter(|c| c.waiting_for(id)) {
@@ -1783,9 +1823,9 @@ impl State {
                 GeoEvent::Error { error, .. } if self.exports_pending > 0 => {
                     self.exports_pending -= 1;
                     let first = error.lines().next().unwrap_or_default();
-                    self.worker_status = format!("Export failed: {first}");
+                    self.fail(format!("Export failed: {first}"));
                 }
-                GeoEvent::Error { error, .. } => self.worker_status = format!("Worker error: {error}"),
+                GeoEvent::Error { error, .. } => self.fail(format!("Worker error: {error}")),
                 GeoEvent::Exported { path } => {
                     self.exports_pending = self.exports_pending.saturating_sub(1);
                     if let Some(name) = path.file_name() {
@@ -1811,8 +1851,8 @@ impl State {
         let (a, b) = self.measure.click(hit, key);
         match self.worker.as_mut().map(|w| w.request_measure(a, b)) {
             Some(Ok(id)) => self.measure.sent(id),
-            Some(Err(e)) => self.worker_status = format!("Measure failed: {e:#}"),
-            None => self.worker_status = "Measuring needs the geometry worker, which isn't running.".to_owned(),
+            Some(Err(e)) => self.fail(format!("Measure failed: {e:#}")),
+            None => self.fail("Measuring needs the geometry worker, which isn't running.".to_owned()),
         }
     }
 
@@ -1904,6 +1944,7 @@ impl State {
 
     /// Pins drawn over the model, with their notes on hover. Click one to edit it.
     fn pins_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        self.check_pins_behind(ui.ctx());
         let Some(loaded) = &self.project else { return };
         let mut clicked = None;
         for (i, pin) in self.pins.iter().enumerate() {
@@ -1918,28 +1959,20 @@ impl State {
             let dot = egui::Rect::from_center_size(screen, egui::vec2(18.0, 18.0));
             let response = ui.interact(dot, ui.id().with(("pin", i)), egui::Sense::click());
             let painter = ui.painter_at(rect);
+            let behind = self.pins_behind.get(i).copied().unwrap_or(false);
             let fill = if response.hovered() { egui::Color32::from_rgb(255, 190, 70) } else { egui::Color32::from_rgb(240, 160, 40) };
-            painter.circle(screen, 9.0, fill, egui::Stroke::new(1.5, egui::Color32::from_black_alpha(200)));
-            painter.text(screen, egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::proportional(11.0), egui::Color32::BLACK);
+            // Faded when the model is in front of it, so it doesn't look stuck to this side.
+            let fade = |c: egui::Color32| if behind && !response.hovered() { c.gamma_multiply(0.35) } else { c };
+            painter.circle(screen, 9.0, fade(fill), egui::Stroke::new(1.5, fade(egui::Color32::from_black_alpha(200))));
+            painter.text(screen, egui::Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::proportional(11.0), fade(egui::Color32::BLACK));
             if response.clicked() {
                 clicked = Some((i, screen));
             }
-            response.on_hover_text(format!("{} (on {}). Click to edit.", pin.note, pin.part));
+            let side = if behind { " Behind the model." } else { "" };
+            response.on_hover_text(format!("{} (on {}).{side} Click to edit.", pin.note, pin.part));
         }
         if let Some((i, screen)) = clicked {
-            match &mut self.pin_edit {
-                // Opening another pin mustn't throw away what is being typed.
-                Some(edit) if edit.unsaved() => {
-                    if edit.index != Some(i) {
-                        edit.error = Some("Save or cancel this note first.".to_owned());
-                    }
-                }
-                _ => {
-                    let pin = &self.pins[i];
-                    let (note, original) = (pin.note.clone(), pin.note.clone());
-                    self.pin_edit = Some(PinEdit { index: Some(i), part: pin.part.clone(), at: pin.at, note, original, error: None, screen });
-                }
-            }
+            self.open_pin(i, screen);
         }
         self.pin_editor(ui);
     }
@@ -1978,10 +2011,9 @@ impl State {
         let Some(edit) = self.pin_edit.as_ref().filter(|_| save || delete) else { return };
         let mut pins = self.pins.clone();
         let pin = intercraft_core::pins::Pin { part: edit.part.clone(), at: edit.at, note: edit.note.trim().to_owned() };
+        let mut removed = None;
         match edit.index.filter(|&i| i < pins.len()) {
-            Some(i) if delete => {
-                pins.remove(i);
-            }
+            Some(i) if delete => removed = Some((i, pins.remove(i))),
             Some(i) => pins[i] = pin,
             None => pins.push(pin),
         }
@@ -1989,12 +2021,119 @@ impl State {
             Ok(()) => {
                 self.pins = pins;
                 self.pin_edit = None;
+                if let Some((at, pin)) = removed {
+                    self.alert = Some(Alert { text: "Deleted the pin.".to_owned(), undo: Some(Undo::Pin(at, pin)), since: Instant::now() });
+                }
             }
             // The editor stays open with the note, so nothing typed is lost.
             Err(e) => {
                 if let Some(edit) = self.pin_edit.as_mut() {
                     edit.error = Some(format!("Couldn't save the pin: {e:#}"));
                 }
+            }
+        }
+    }
+
+    /// Something went wrong where the user is working: say so over the view until it
+    /// is dismissed, as well as in the status bar.
+    pub(crate) fn fail(&mut self, text: String) {
+        self.alert = Some(Alert { text: text.clone(), undo: None, since: Instant::now() });
+        self.worker_status = text;
+    }
+
+    /// Something was deleted: offer to take it back right there.
+    fn deleted(&mut self, text: String) {
+        self.worker_status = format!("{text} Ctrl+Z brings it back.");
+        if let Some(head) = self.history.head {
+            self.alert = Some(Alert { text, undo: Some(Undo::Change(head)), since: Instant::now() });
+        }
+    }
+
+    /// The failure or undoable delete, at the top of the view.
+    fn alert_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect, right: f32) {
+        let Some(alert) = &self.alert else { return };
+        // Undo must take back that delete and nothing else.
+        let moved_on = matches!(alert.undo, Some(Undo::Change(head)) if self.history.head != Some(head));
+        if moved_on || (alert.undo.is_some() && alert.since.elapsed() > UNDO_SHOWN) {
+            self.alert = None;
+            return;
+        }
+        let top = self.below_toolbar(rect) + if self.measure.active { 180.0 } else { 0.0 };
+        let width = (right - rect.left() - 40.0).clamp(180.0, 460.0);
+        let (mut undo, mut dismiss, mut hovered) = (false, false, false);
+        egui::Area::new(egui::Id::new("alert"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(egui::pos2((rect.left() + right) / 2.0, top))
+            .show(ui.ctx(), |ui| {
+                let frame = egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(width);
+                    ui.horizontal_wrapped(|ui| {
+                        if alert.undo.is_some() {
+                            ui.label(&alert.text);
+                            undo = ui.button("Undo delete").clicked();
+                        } else {
+                            ui.colored_label(ui.visuals().error_fg_color, &alert.text);
+                        }
+                        dismiss = ui.button("Dismiss").clicked();
+                    });
+                });
+                hovered = frame.response.contains_pointer();
+            });
+        if hovered {
+            // Resting the pointer on it keeps it there.
+            if let Some(alert) = &mut self.alert {
+                alert.since = Instant::now();
+            }
+        }
+        if undo {
+            match self.alert.take().and_then(|a| a.undo) {
+                Some(Undo::Change(_)) => self.undo(),
+                Some(Undo::Pin(at, pin)) => self.restore_pin(at, pin),
+                None => {}
+            }
+        } else if dismiss {
+            self.alert = None;
+        }
+    }
+
+    fn restore_pin(&mut self, at: usize, pin: intercraft_core::pins::Pin) {
+        let mut pins = self.pins.clone();
+        pins.insert(at.min(pins.len()), pin);
+        match intercraft_core::pins::save(&self.project_dir, &pins) {
+            Ok(()) => self.pins = pins,
+            Err(e) => self.fail(format!("Couldn't bring the pin back: {e:#}")),
+        }
+    }
+
+    /// Open a pin's note, unless another note is being written.
+    fn open_pin(&mut self, i: usize, screen: egui::Pos2) {
+        let Some(pin) = self.pins.get(i) else { return };
+        match &mut self.pin_edit {
+            Some(edit) if edit.unsaved() => {
+                if edit.index != Some(i) {
+                    edit.error = Some("Save or cancel this note first.".to_owned());
+                }
+            }
+            _ => {
+                let (note, original) = (pin.note.clone(), pin.note.clone());
+                self.pin_edit = Some(PinEdit { index: Some(i), part: pin.part.clone(), at: pin.at, note, original, error: None, screen });
+            }
+        }
+    }
+
+    /// Work out which pins are behind the model, when the view has changed.
+    fn check_pins_behind(&mut self, ctx: &egui::Context) {
+        let view: PinView = (self.viewport.view_key(), self.history.head, self.hidden.len(), self.pins.len());
+        match &self.pins_checked {
+            Some((_, seen)) if *seen == view => {}
+            // Casting a ray through a big model isn't free, so not on every frame of an orbit.
+            Some((at, _)) if at.elapsed() < Duration::from_millis(150) => ctx.request_repaint_after(Duration::from_millis(150)),
+            _ => {
+                let Some(loaded) = &self.project else { return };
+                let places = self.pins.iter().map(|p| p.shown_at(&loaded.project));
+                self.pins_behind = places.map(|at| at.is_some_and(|a| self.viewport.occluded(a.map(|v| v as f32)))).collect();
+                self.pins_checked = Some((Instant::now(), view));
             }
         }
     }
@@ -2103,8 +2242,8 @@ impl State {
         };
         match self.worker.as_mut().map(|w| w.request_reference(&key, kind, index, point)) {
             Some(Ok(id)) => self.reference = Some((id, hit.part)),
-            Some(Err(e)) => self.worker_status = format!("Couldn't look that up: {e:#}"),
-            None => self.worker_status = "Pointing at the model needs the geometry worker, which isn't running.".to_owned(),
+            Some(Err(e)) => self.fail(format!("Couldn't look that up: {e:#}")),
+            None => self.fail("Pointing at the model needs the geometry worker, which isn't running.".to_owned()),
         }
     }
 
@@ -2147,16 +2286,18 @@ impl State {
 
     fn sync_meshes(&mut self) {
         if let Some(error) = self.viewport.take_gpu_error() {
-            self.worker_status = if self.viewport.gpu_lost() {
+            let said = if self.viewport.gpu_lost() {
                 // Every change is already saved, so restarting loses nothing.
                 "The graphics card stopped responding. Your work is saved; close InterCraft and open it again.".to_owned()
             } else {
                 let first = error.lines().next().unwrap_or_default().to_owned();
                 format!("The graphics card reported an error and the app carried on ({first}). If parts look wrong, hide some or reopen the project.")
             };
+            self.fail(said);
         }
         let Some(loaded) = &self.project else { return };
 
+        let mut failed = None;
         for (i, part) in loaded.project.parts.iter().enumerate() {
             let mut wanted = None;
             let mut wanted_pose = None;
@@ -2184,10 +2325,10 @@ impl State {
                     let slot = color_slot(&loaded.project.parts, i);
                     if !self.viewport.set_mesh(&part.name, mesh, part_color(part.kind, slot)) {
                         // Marked as shown anyway, so it isn't tried again every frame.
-                        self.worker_status = format!(
+                        failed = Some(format!(
                             "Not enough graphics memory to show '{}'. Hide or delete some parts, or close other programs, then reopen the project.",
                             part.name
-                        );
+                        ));
                     }
                     if self.hidden.contains(&part.name) {
                         self.viewport.set_visible(&part.name, false);
@@ -2198,7 +2339,7 @@ impl State {
                         None => self.mesh_pose.remove(&part.name),
                     };
                 }
-                Err(e) => self.worker_status = format!("Mesh load failed: {e:#}"),
+                Err(e) => failed = Some(format!("Mesh load failed: {e:#}")),
             }
         }
 
@@ -2207,6 +2348,9 @@ impl State {
         self.shown.retain(|name, _| names.contains(name.as_str()));
         self.mesh_pose.retain(|name, _| names.contains(name.as_str()));
         self.hidden.retain(|name| names.contains(name.as_str()));
+        if let Some(text) = failed {
+            self.fail(text);
+        }
     }
 
     /// Keep the selection pointing at things that still exist after a reload.
@@ -2294,6 +2438,21 @@ impl State {
         if ui.button("Import STEP...").on_hover_text("Add a part from a STEP file").clicked() {
             action = Some(PartAction::Import);
         }
+        // The pins as a list: another way to them, from the keyboard too.
+        if !self.pins.is_empty() {
+            ui.add_space(6.0);
+            ui.strong("Pins");
+            for (i, pin) in self.pins.iter().enumerate() {
+                let mut note: String = pin.note.chars().take(36).collect();
+                if note.len() < pin.note.len() {
+                    note.push('…');
+                }
+                let row = ui.button(format!("{}. {note}", i + 1)).on_hover_text(format!("{} (on {})", pin.note, pin.part));
+                if row.clicked() {
+                    action = Some(PartAction::OpenPin(i, row.rect.right_top()));
+                }
+            }
+        }
         // Delete removes the selected part while the pointer is over this list.
         let typing = ui.ctx().egui_wants_keyboard_input();
         if ui.ui_contains_pointer() && !typing && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
@@ -2303,6 +2462,7 @@ impl State {
         }
 
         match action {
+            Some(PartAction::OpenPin(i, screen)) => self.open_pin(i, screen),
             Some(PartAction::Select(name)) => {
                 if self.selected_part.as_ref() != Some(&name) {
                     self.selected_part = Some(name.clone());
@@ -2323,7 +2483,7 @@ impl State {
             Some(PartAction::GroupDelete(group)) => self.delete_group(&group),
             Some(PartAction::Ungroup(group)) => {
                 if let Err(e) = self.rename_group(&group, "") {
-                    self.worker_status = format!("Couldn't ungroup '{group}': {e:#}");
+                    self.fail(format!("Couldn't ungroup '{group}': {e:#}"));
                 }
             }
             Some(PartAction::PartGroup(part, group)) => self.rename = Some((RenameTarget::PartGroup(part), group, None)),
@@ -2356,16 +2516,16 @@ impl State {
                 for name in &names {
                     self.hidden.remove(name);
                 }
-                self.worker_status = format!("Deleted the group '{group}' ({} parts). Ctrl+Z brings it back.", names.len());
+                self.deleted(format!("Deleted the group '{group}' ({} parts).", names.len()));
             }
-            Err(e) => self.worker_status = format!("Couldn't delete '{group}': {e:#}"),
+            Err(e) => self.fail(format!("Couldn't delete '{group}': {e:#}")),
         }
     }
 
     fn move_group(&mut self, group: &str, position: [f64; 3], rotation: [f64; 3]) {
         match self.edit_project(|p| p.move_group(group, position, rotation).and_then(|()| p.save())) {
             Ok(()) => self.worker_status = format!("Moved the group '{group}'. Ctrl+Z undoes it."),
-            Err(e) => self.worker_status = format!("Couldn't move '{group}': {e:#}"),
+            Err(e) => self.fail(format!("Couldn't move '{group}': {e:#}")),
         }
     }
 
@@ -2447,6 +2607,7 @@ impl State {
             }
             let lowest = members.iter().filter_map(|(_, p)| self.latest_report(p)).map(|r| r.bbox_min[2]).reduce(f64::min);
             let floor = ui.add_enabled(lowest.is_some_and(|z| z.abs() > 1e-6), egui::Button::new("Rest on the floor"));
+            let floor = floor.on_disabled_hover_text("It already sits on the floor, or nothing in it has built yet");
             if floor.on_hover_text("Moves the group up or down so its lowest point sits at Z = 0").clicked() {
                 *action = Some(PartAction::GroupMove(group.to_owned(), [0.0, 0.0, -lowest.unwrap_or(0.0)], [0.0; 3]));
                 ui.close();
@@ -2975,6 +3136,8 @@ fn encode_png(pixels: &[u8], width: u32, height: u32) -> anyhow::Result<Vec<u8>>
 
 /// What a click in the parts list asked for, applied once the list is drawn.
 enum PartAction {
+    /// A pin picked from the list, and where to open its note.
+    OpenPin(usize, egui::Pos2),
     Select(String),
     Visible(String, bool),
     Isolate(String),

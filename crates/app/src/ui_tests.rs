@@ -1027,6 +1027,90 @@ fn separating_an_assembly_cant_be_closed_halfway() {
 }
 
 #[test]
+fn escape_closes_dialogs_but_keeps_a_note_being_written() {
+    let _one = one_at_a_time();
+    let project = example_project("escape");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let escape = |h: &mut Harness<'static, App>| {
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+    };
+
+    h.state_mut().state.rename = Some((RenameTarget::Part("RodBracket".into()), "RodBracket".into(), None));
+    h.run_steps(3);
+    escape(&mut h);
+    assert!(h.state().state.rename.is_none(), "rename");
+    h.state_mut().settings_open = true;
+    h.run_steps(3);
+    escape(&mut h);
+    assert!(!h.state().settings_open, "settings");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::N);
+    h.run_steps(3);
+    assert!(h.state().new_project.is_some());
+    escape(&mut h);
+    assert!(h.state().new_project.is_none(), "new project");
+
+    // A pin note takes focus as it opens, and Escape doesn't throw it away.
+    let rect = h.state().state.viewport.camera().4.expect("drawn");
+    right_click(&mut h, rect.center());
+    click(&mut h, "Add a pin here");
+    h.run_steps(2);
+    h.event(egui::Event::Text("typed straight away".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().state.pin_edit.as_ref().map(|e| e.note.as_str()), Some("typed straight away"));
+    escape(&mut h);
+    let edit = h.state().state.pin_edit.as_ref().expect("an unsaved note stays");
+    assert!(edit.error.as_deref().is_some_and(|e| e.contains("Not saved yet")));
+    click(&mut h, "Cancel");
+    assert!(h.state().state.pin_edit.is_none());
+}
+
+#[test]
+fn tab_can_leave_the_rename_box() {
+    let _one = one_at_a_time();
+    let project = example_project("rename-tab");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    h.state_mut().state.rename = Some((RenameTarget::Part("RodBracket".into()), "RodBracket".into(), None));
+    h.run_steps(4);
+    let field = h.ctx.memory(|m| m.focused()).expect("the name box has focus");
+    h.key_press(egui::Key::Tab);
+    h.run_steps(5);
+    assert_ne!(h.ctx.memory(|m| m.focused()), Some(field), "focus was pulled back");
+}
+
+#[test]
+fn a_failed_part_says_so_in_words() {
+    let _one = one_at_a_time();
+    let project = example_project("failed-words");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let mut agent = intercraft_tools::ToolHost::new(project.clone());
+    agent.call("add_part", &serde_json::json!({ "name": "Broken" })).unwrap();
+    agent.call("add_feature", &serde_json::json!({ "part": "Broken", "label": "Body", "code": "part = Box(p['missing'], 1, 1)" })).unwrap();
+    wait_until(&mut h, "the failure", |app| {
+        app.state.building.is_empty() && app.state.results.iter().any(|((p, _), e)| p == "Broken" && !e.result.ok)
+    });
+    h.run_steps(3);
+    assert!(h.query_by_label("failed").is_some(), "in the parts list");
+    h.state_mut().state.selected_part = Some("Broken".into());
+    h.run_steps(3);
+    assert!(h.query_by_label("Failed").is_some(), "on its step in the timeline");
+    // The app itself uses the readable text colours, in both themes.
+    let readable = egui::Context::default();
+    crate::settings::readable_text(&readable);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        assert_eq!(h.ctx.style_of(theme).visuals.weak_text_color, readable.style_of(theme).visuals.weak_text_color, "{theme:?}");
+    }
+    shot(&mut h, "failed-part");
+    h.state_mut().state.chat.use_server("http://127.0.0.1:9/v1", "test-model");
+    h.ctx.set_theme(egui::Theme::Light);
+    h.run_steps(3);
+    shot(&mut h, "failed-part-light");
+}
+
+#[test]
 fn opening_a_folder_finds_its_project_or_offers_to_make_one() {
     let _one = one_at_a_time();
     let project = example_project("open-folder");

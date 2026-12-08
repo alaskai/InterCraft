@@ -13,3 +13,6 @@ exports/
 # Undo history and lock file the viewer keeps in each project
 .intercraft/
 .intercraft.lock
+
+# Release builds from dev/package.ps1
+/dist/

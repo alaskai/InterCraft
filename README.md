@@ -3,7 +3,21 @@
 A desktop tool for watching an LLM build a parametric CAD model, one feature at a time. It is not a CAD package. The model is a list of small build123d snippets, and the app rebuilds and redraws the part every time one of them changes.
 
 > [!note]
-> Status: milestone 3. An LLM can edit the model from the built-in chat panel (API key or your own Claude Code) or from any MCP client. Projects can be created, opened and exported from the menus. The sketch panel is not built yet.
+> Status: version 0.1.0, Windows only. An LLM can edit the model from the built-in chat panel (API key, your own Claude Code or an OpenAI-compatible server) or from any MCP client. No release has been published yet. Build from source (below), or make the portable zip yourself.
+
+## Install a release
+
+A release is one portable zip. Unzip it anywhere and run `intercraft.exe`. It holds its own Python and geometry worker, so nothing else needs installing. Windows will say "Windows protected your PC" because the exe is not signed: choose More info, then Run anyway. The zip's `README.txt` says where your projects and settings are kept, and `THIRD-PARTY-NOTICES.txt` lists the software it is built from.
+
+To check a program, run `intercraft-mcp.exe --self-test` from the folder. It builds a small block with the bundled Python and says so.
+
+### Making the zip
+
+```powershell
+powershell -File dev\package.ps1
+```
+
+It builds the release programs, adds Python 3.11 (downloaded and checked against a pinned hash) and the packages in `worker/requirements.lock`, runs the self-test with nothing else on the path, and writes `dist\InterCraft-<version>-windows-x64.zip` and its SHA-256. It needs Rust and a 64-bit Python 3.11 with pip (`-Python path	o\python.exe` picks one). The GitHub workflow `Release` does the same for a version tag and leaves a draft release to publish by hand.
 
 ## Requirements
 

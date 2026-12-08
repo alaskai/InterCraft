@@ -4,6 +4,12 @@ members = ["crates/core", "crates/geo", "crates/tools", "crates/llm", "crates/ap
 # Plain `cargo run` starts the viewer. Use `--workspace` to build or test everything.
 default-members = ["crates/app"]
 
+# A release is smaller and faster than a debug build, and the geometry worker (Python)
+# does the heavy work either way.
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

@@ -1,3 +1,6 @@
+// A release has no console window behind it. A debug build keeps one, for its logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 // InterCraft: watch an LLM (or you) edit a parametric model, one feature at a time.
 // eframe/egui 0.36.2 (wgpu 30), egui_dock 0.21.1, egui_commonmark 0.25, rfd 0.18, glam 0.34, bytemuck 1, png 0.18
 // Worker: Python 3.11, build123d 0.13.0, numpy 2.4.6
@@ -51,7 +54,7 @@ fn main() -> eframe::Result {
             .iter()
             .map(PathBuf::from)
             .find(|p| p.join("project.json").exists())
-            .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bracket")))
+            .unwrap_or_else(menus::first_project)
     });
 
     let options = eframe::NativeOptions {

@@ -1,0 +1,54 @@
+# Builds the portable Windows release (see dev/package.ps1) and, for a version tag,
+# leaves it as a DRAFT release for the maintainer to read and publish by hand.
+# Run it by hand (Actions > Release > Run workflow) to test the packaging: it then only
+# keeps the zip as a build artifact.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Windows zip
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: The tag must match the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match version $version" }
+      - name: Build, bundle and test the zip
+        shell: pwsh
+        run: ./dev/package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InterCraft-windows-x64
+          path: |
+            dist/InterCraft-*.zip
+            dist/InterCraft-*.zip.sha256
+          if-no-files-found: error
+      - name: Draft the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem dist -Filter "InterCraft-*.zip*").FullName
+          gh release create "${{ github.ref_name }}" --draft --verify-tag --title "InterCraft ${{ github.ref_name }}" --notes-file CHANGELOG.md $files

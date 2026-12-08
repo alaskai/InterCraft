@@ -15,6 +15,9 @@ fn main() -> Result<()> {
     // A folder argument pins the server to one project. Without one it follows the viewer.
     // --chat-panel means the client is InterCraft's own chat, which can show ask_user questions.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--self-test") {
+        return self_test();
+    }
     let chat_panel = args.iter().any(|a| a == "--chat-panel");
     let folder = args.iter().find(|a| !a.starts_with("--")).cloned();
     let mut server = match folder.or_else(|| std::env::var("INTERCRAFT_PROJECT").ok()) {
@@ -49,6 +52,23 @@ fn main() -> Result<()> {
             stdout.flush()?;
         }
     }
+    Ok(())
+}
+
+/// `--self-test`: build a small part with the Python and worker this program finds, and
+/// say so. Lets a packaged build prove it works on a machine without a window.
+fn self_test() -> Result<()> {
+    let (python, worker) = intercraft_geo::worker_paths();
+    println!("python: {}", python.display());
+    println!("worker: {}", worker.display());
+    let dir = std::env::temp_dir().join(format!("intercraft-self-test-{}", std::process::id()));
+    let mut host = ToolHost::new(dir.clone());
+    host.call("add_part", &json!({ "name": "Block" }))?;
+    let report = host.call("add_feature", &json!({ "part": "Block", "label": "Body", "code": "part = Box(10, 20, 30)" }))?;
+    let volume = report["features"][0]["volume_mm3"].as_f64().unwrap_or(0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+    anyhow::ensure!((volume - 6000.0).abs() < 1e-6, "the worker built the wrong volume ({volume} mm3 instead of 6000): {report}");
+    println!("ok: built a 10 x 20 x 30 block, volume {volume} mm3");
     Ok(())
 }
 

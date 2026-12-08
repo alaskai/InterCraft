@@ -1901,6 +1901,7 @@ name = "intercraft-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "intercraft-geo",
  "intercraft-tools",
  "serde_json",
 ]

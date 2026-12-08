@@ -18,6 +18,42 @@ pub fn default_projects_dir() -> PathBuf {
     dirs::document_dir().unwrap_or_else(std::env::temp_dir).join("InterCraft Projects")
 }
 
+/// The project to open when there is none to go back to. A release has an example next to
+/// the program: it is copied into the projects folder first, so the shipped copy is never
+/// edited. A checkout opens its own example in place.
+pub fn first_project() -> PathBuf {
+    let shipped = intercraft_geo::install_dir().map(|dir| dir.join("examples").join("bracket"));
+    match shipped.filter(|dir| dir.join("project.json").exists()) {
+        Some(example) => copy_example(&example, &default_projects_dir().join("Rod bracket demo")).unwrap_or(example),
+        None => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bracket")),
+    }
+}
+
+/// Copy an example project to `to`, unless something is already there. Returns where it is.
+fn copy_example(from: &Path, to: &Path) -> std::io::Result<PathBuf> {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            // The undo history and lock belong to whoever has used it.
+            if entry.file_name().to_string_lossy().starts_with(".intercraft") {
+                continue;
+            }
+            let target = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+    if !to.join("project.json").exists() {
+        copy(from, to)?;
+    }
+    Ok(to.to_path_buf())
+}
+
 /// Viewport in the middle, parts and inspector on the left, chat on the right, timeline below.
 /// The simple layout gives the 3D view and chat more room and the timeline less.
 pub fn default_dock(simple: bool) -> DockState<Tab> {
@@ -573,5 +609,26 @@ mod tests {
         for bad in ["", "   ", "../up", "a/b", "C:", "x".repeat(61).as_str(), "name*"] {
             assert!(check_project_name(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn a_shipped_example_is_copied_and_never_overwritten() {
+        let root = std::env::temp_dir().join(format!("intercraft-example-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let from = root.join("shipped");
+        std::fs::create_dir_all(from.join("Part")).unwrap();
+        std::fs::write(from.join("project.json"), "{}").unwrap();
+        std::fs::write(from.join("Part/010.py"), "part = None").unwrap();
+        std::fs::create_dir_all(from.join(".intercraft")).unwrap();
+        std::fs::write(from.join(".intercraft/history.json"), "x").unwrap();
+
+        let to = root.join("mine");
+        assert_eq!(copy_example(&from, &to).unwrap(), to);
+        assert!(to.join("Part/010.py").exists() && !to.join(".intercraft").exists());
+        // The user's edits survive the next start.
+        std::fs::write(to.join("project.json"), "{\"edited\": true}").unwrap();
+        copy_example(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("project.json")).unwrap(), "{\"edited\": true}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

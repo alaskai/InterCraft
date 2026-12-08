@@ -361,8 +361,12 @@ impl ChatPanel {
 
     fn config(&self) -> Config {
         // The Claude Code session starts its own InterCraft MCP server, pinned to this project.
-        let launcher = std::path::absolute(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/mcp_launcher.py"))
-            .unwrap_or_default();
+        let (mcp_command, mut mcp_args) = mcp_server();
+        mcp_args.extend([
+            self.project_dir.to_string_lossy().into_owned(),
+            // Adds ask_user, which only this chat panel can show.
+            "--chat-panel".to_owned(),
+        ]);
         Config {
             provider: self.settings.provider,
             anthropic: AnthropicSettings {
@@ -373,13 +377,8 @@ impl ChatPanel {
             },
             claude_code: ClaudeCodeSettings {
                 project_dir: self.project_dir.clone(),
-                mcp_command: "python".to_owned(),
-                mcp_args: vec![
-                    launcher.to_string_lossy().into_owned(),
-                    self.project_dir.to_string_lossy().into_owned(),
-                    // Adds ask_user, which only this chat panel can show.
-                    "--chat-panel".to_owned(),
-                ],
+                mcp_command,
+                mcp_args,
                 model: self.settings.claude_code_model.clone(),
                 extra_prompt: format!("{CLAUDE_CODE_PROMPT}\n{}", self.settings.explain.model_note()),
             },
@@ -1416,6 +1415,27 @@ fn provider_name(provider: Provider) -> &'static str {
     }
 }
 
+/// How to start the InterCraft tools server: the program shipped next to this one, or,
+/// in a checkout, the launcher that builds and runs it. The folder to work in and
+/// `--chat-panel` are added by the caller.
+fn mcp_server() -> (String, Vec<String>) {
+    let shipped = intercraft_geo::install_dir().map(|dir| dir.join(if cfg!(windows) { "intercraft-mcp.exe" } else { "intercraft-mcp" }));
+    if let Some(exe) = shipped.filter(|exe| exe.exists()) {
+        return (exe.to_string_lossy().into_owned(), Vec::new());
+    }
+    let launcher = std::path::absolute(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/mcp_launcher.py")).unwrap_or_default();
+    ("python".to_owned(), vec![launcher.to_string_lossy().into_owned()])
+}
+
+/// A command line for the terminal, with the paths in quotes.
+fn quoted(program: &str, args: &[String]) -> String {
+    let mut line = if program == "python" { program.to_owned() } else { format!("\"{program}\"") };
+    for arg in args {
+        line.push_str(&format!(" \"{arg}\""));
+    }
+    line
+}
+
 fn claude_code_model_name(alias: &str) -> &'static str {
     CLAUDE_CODE_MODELS
         .iter()
@@ -1425,13 +1445,9 @@ fn claude_code_model_name(alias: &str) -> &'static str {
 
 /// Shown when there's no API key: subscription users can drive InterCraft from Claude Code.
 fn subscription_help(ui: &mut egui::Ui) {
-    // Registers the server for every folder, using the launcher that ships with this checkout.
-    let launcher = std::path::absolute(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/mcp_launcher.py"))
-        .unwrap_or_default();
-    let command = format!(
-        "claude mcp add --scope user intercraft -- python \"{}\"",
-        launcher.display()
-    );
+    // Registers the server for every folder.
+    let (program, args) = mcp_server();
+    let command = format!("claude mcp add --scope user intercraft -- {}", quoted(&program, &args));
 
     egui::Frame::new()
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
@@ -1824,5 +1840,16 @@ mod next_step_tests {
         let (body, steps) = next_steps("Next: in the middle\nmore text");
         assert_eq!((body, steps.len()), ("Next: in the middle\nmore text", 0));
         assert_eq!(next_steps("Next: a | b | c | d").1.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::quoted;
+
+    #[test]
+    fn paths_with_spaces_are_quoted_for_the_terminal() {
+        assert_eq!(quoted("python", &["C:/My Tools/launch.py".into()]), "python \"C:/My Tools/launch.py\"");
+        assert_eq!(quoted("C:/Program Files/InterCraft/intercraft-mcp.exe", &[]), "\"C:/Program Files/InterCraft/intercraft-mcp.exe\"");
     }
 }

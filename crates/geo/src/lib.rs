@@ -202,7 +202,7 @@ impl PythonWorker {
         let python = find_python();
         let script = find_worker_script();
         if !script.exists() {
-            bail!("worker script not found at {}", script.display());
+            bail!("worker script not found at {}. Keep the worker folder next to the program", script.display());
         }
 
         let mut cmd = Command::new(&python);
@@ -219,7 +219,7 @@ impl PythonWorker {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("starting worker with {}", python.display()))?;
+            .with_context(|| format!("starting the geometry worker with {}. Keep the python folder next to the program, or install Python 3.11 with the packages in worker/requirements.lock", python.display()))?;
         #[cfg(windows)]
         let job = job::Job::limit(&child, MEMORY_LIMIT);
         let mut stdin = child.stdin.take().context("worker stdin")?;
@@ -550,9 +550,35 @@ impl Drop for PythonWorker {
     }
 }
 
+/// The folder the program runs from. A release is unzipped into one folder, with
+/// `python` and `worker` beside the program, so it works from wherever it was put.
+pub fn install_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+/// The Python that ships with a release, if `dir` holds one.
+pub fn bundled_python(dir: &Path) -> Option<PathBuf> {
+    let python = dir.join("python").join(if cfg!(windows) { "python.exe" } else { "bin/python" });
+    python.exists().then_some(python)
+}
+
+/// The worker script that ships with a release, if `dir` holds one.
+pub fn bundled_worker(dir: &Path) -> Option<PathBuf> {
+    let script = dir.join("worker").join("worker.py");
+    script.exists().then_some(script)
+}
+
+/// Which Python and worker script will be used, for support and the self-test.
+pub fn worker_paths() -> (PathBuf, PathBuf) {
+    (find_python(), find_worker_script())
+}
+
 fn find_python() -> PathBuf {
     if let Some(p) = std::env::var_os("INTERCRAFT_PYTHON") {
         return p.into();
+    }
+    if let Some(bundled) = install_dir().and_then(|dir| bundled_python(&dir)) {
+        return bundled;
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let venv = Path::new(&local).join("InterCraft/venv/Scripts/python.exe");
@@ -566,6 +592,9 @@ fn find_python() -> PathBuf {
 fn find_worker_script() -> PathBuf {
     if let Some(p) = std::env::var_os("INTERCRAFT_WORKER") {
         return p.into();
+    }
+    if let Some(bundled) = install_dir().and_then(|dir| bundled_worker(&dir)) {
+        return bundled;
     }
     // Dev layout: the worker sits next to the crates folder.
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/worker.py")
@@ -663,6 +692,22 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_folder_is_found_by_what_is_in_it() {
+        let dir = std::env::temp_dir().join(format!("intercraft-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(bundled_python(&dir).is_none() && bundled_worker(&dir).is_none(), "an empty folder holds neither");
+        let python = dir.join("python").join(if cfg!(windows) { "python.exe" } else { "bin/python" });
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, "").unwrap();
+        std::fs::create_dir_all(dir.join("worker")).unwrap();
+        std::fs::write(dir.join("worker/worker.py"), "").unwrap();
+        assert_eq!(bundled_python(&dir), Some(python));
+        assert_eq!(bundled_worker(&dir), Some(dir.join("worker").join("worker.py")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn sample() -> Vec<u8> {
         let mut b = b"ICM2".to_vec();

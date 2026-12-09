@@ -86,6 +86,7 @@ struct App {
     dock: DockState<Tab>,
     state: State,
     settings_open: bool,
+    help_open: bool,
     new_project: Option<menus::NewProjectDialog>,
     /// A folder picked with File > Open that isn't a project yet, offered to make into one.
     make_project: Option<PathBuf>,
@@ -279,6 +280,7 @@ impl App {
             || self.make_project.is_some()
             || self.new_project.is_some()
             || self.state.pin_edit.is_some()
+            || self.help_open
             || self.settings_open;
         // An open list or menu takes Escape first.
         if !dialog || egui::Popup::is_any_open(ctx) || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -298,6 +300,8 @@ impl App {
             } else {
                 self.state.pin_edit = None;
             }
+        } else if self.help_open {
+            self.help_open = false;
         } else {
             self.settings_open = false;
         }
@@ -381,7 +385,7 @@ impl App {
         let _ = settings::Settings::remember_project(&state.project_dir);
         state.reload_project();
         let first_run = !saved.onboarded;
-        Ok(Self { dock, state, settings_open: false, new_project: None, make_project: None, was_focused: true, title_dirty: true, first_run })
+        Ok(Self { dock, state, settings_open: false, help_open: false, new_project: None, make_project: None, was_focused: true, title_dirty: true, first_run })
     }
 
     /// Switch to another project folder.
@@ -454,7 +458,9 @@ impl eframe::App for App {
                 if !self.state.building.is_empty() || self.state.exports_pending > 0 {
                     ui.spinner();
                 }
-                ui.label(&self.state.worker_status);
+                // The worker's version belongs in About, not in the bar all the time.
+                let status = &self.state.worker_status;
+                ui.label(if status.starts_with("Geometry worker ready") { "Ready" } else { status.as_str() });
                 if let Some(dir) = &self.state.export_dir {
                     if ui.small_button("Show files").clicked() {
                         menus::reveal(dir);
@@ -467,6 +473,7 @@ impl eframe::App for App {
         });
         self.close_on_escape(&ctx);
         self.settings_window(&ctx);
+        self.help_window(&ctx);
         self.first_run_window(&ctx);
         self.new_project_window(&ctx);
         self.make_project_window(&ctx);
@@ -985,7 +992,7 @@ impl State {
             egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
                 // Wraps onto a second row in a narrow window rather than running off the edge.
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Fit").on_hover_text("Fit to view (F, or double click)").clicked() {
+                    if ui.button("Zoom to fit").on_hover_text("Fit the model in the view (F, or double click)").clicked() {
                         self.viewport.fit();
                     }
                     if ui.selectable_label(self.measure.active, "Measure").on_hover_text("Measure (M)").clicked() {
@@ -1039,6 +1046,7 @@ impl State {
         self.review_panel(ui, rect, right);
         self.pins_ui(ui, rect);
         self.alert_ui(ui, rect, right);
+        self.empty_view_ui(ui, rect, right);
         if let Some(pos) = input.context {
             self.menu = Some((pos, self.viewport.pick(pos), true));
             // A note being written is never thrown away by opening the menu.
@@ -1931,7 +1939,7 @@ impl State {
                             self.selected_part = Some(part.clone());
                             self.selected_step = None;
                         }
-                        if item(ui, "Ask about this") {
+                        if item(ui, "Add to chat message") {
                             self.request_reference(hit.clone());
                         }
                         if let Some(why) = pin_blocked {
@@ -2461,7 +2469,7 @@ impl State {
         ui.weak(format!("Units: {}", loaded.project.units));
         ui.separator();
         if loaded.project.parts.is_empty() {
-            ui.weak("No parts yet. Ask the LLM to add one.");
+            ui.weak("No parts yet. Describe one in the chat, or import a STEP file.");
         }
 
         let mut action = None;
@@ -2543,6 +2551,38 @@ impl State {
             Some(PartAction::Explain(name)) => self.ask_chat(&explain_part(&name)),
             Some(PartAction::Import) => self.import_step_dialog(),
             None => {}
+        }
+    }
+
+    /// What the Inspector and Timeline say when there is no part to show.
+    fn no_part_text(&self, timeline: bool) -> &'static str {
+        if self.project.as_ref().is_some_and(|p| p.project.parts.is_empty()) {
+            if timeline { "The timeline fills in as parts are made." } else { "A part's details show here once there is one." }
+        } else {
+            "Select a part to see its steps."
+        }
+    }
+
+    /// A project with nothing in it yet: say where to start.
+    fn empty_view_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect, right: f32) {
+        let empty = self.project.as_ref().is_some_and(|p| p.project.parts.is_empty());
+        if !empty || self.import.is_some() {
+            return;
+        }
+        let mut describe = false;
+        egui::Area::new(egui::Id::new("empty view"))
+            .order(egui::Order::Middle)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(egui::pos2((rect.left() + right) / 2.0, rect.center().y))
+            .show(ui.ctx(), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("Nothing here yet").heading());
+                    ui.label("Describe a part in the chat, or import a STEP file.");
+                    describe = ui.button("Describe a part").clicked();
+                });
+            });
+        if describe {
+            self.chat.focus_input();
         }
     }
 
@@ -2820,7 +2860,7 @@ impl State {
         draft: &mut Option<CodeDraft>,
     ) -> Option<InspectorAction> {
         let Some((_, part)) = self.selected_part() else {
-            ui.weak("Select a part to see its steps.");
+            ui.weak(self.no_part_text(false));
             return None;
         };
         let mut commit = None;
@@ -2952,24 +2992,31 @@ impl State {
                     trim_mm(r.bbox_max[2] - r.bbox_min[2])
                 ));
                 ui.end_row();
-                ui.label("Faces / edges");
-                ui.monospace(format!("{} / {}", r.faces, r.edges));
-                ui.end_row();
-                ui.label("Valid solid");
-                ui.monospace(if r.valid { "yes" } else { "NO" });
-                ui.end_row();
+                // Counts and timings are for people who know CAD. A bad solid is shown to everyone.
+                if !self.simple {
+                    ui.label("Faces / edges");
+                    ui.monospace(format!("{} / {}", r.faces, r.edges));
+                    ui.end_row();
+                }
+                if !self.simple || !r.valid {
+                    ui.label("Valid solid");
+                    ui.monospace(if r.valid { "yes" } else { "NO" });
+                    ui.end_row();
+                }
                 if r.faces_not_drawn > 0 {
                     ui.label("Not drawn").on_hover_text("Faces that couldn't be turned into triangles for the view. They are still part of the shape, so measuring and export are not affected.");
                     ui.monospace(format!("{} faces", r.faces_not_drawn));
                     ui.end_row();
                 }
-                ui.label("Build time");
-                ui.monospace(if result.cached {
-                    "cached".to_owned()
-                } else {
-                    format!("{:.0} ms", result.ms)
-                });
-                ui.end_row();
+                if !self.simple {
+                    ui.label("Build time");
+                    ui.monospace(if result.cached {
+                        "cached".to_owned()
+                    } else {
+                        format!("{:.0} ms", result.ms)
+                    });
+                    ui.end_row();
+                }
             });
         }
         commit
@@ -2978,7 +3025,7 @@ impl State {
     /// One card per step of the selected part, oldest on the left.
     fn timeline_ui(&mut self, ui: &mut egui::Ui) {
         let Some((_, part)) = self.selected_part() else {
-            ui.weak("Select a part to see its steps.");
+            ui.weak(self.no_part_text(true));
             return;
         };
         ui.horizontal(|ui| {
@@ -2998,6 +3045,16 @@ impl State {
         let mut delete = None;
         let mut shift = None;
         let mut rename = None;
+        // "Latest" stays at the right edge, so it is never scrolled out of sight.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let latest = step_card(ui, self.selected_step.is_none(), |ui| {
+                ui.strong("Latest");
+                ui.weak("Show the current part");
+            });
+            if latest.clicked() {
+                clicked = Some(None);
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
         egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 for (i, step) in steps(part).iter().enumerate() {
@@ -3063,13 +3120,8 @@ impl State {
                     });
                 }
 
-                let latest = step_card(ui, self.selected_step.is_none(), |ui| {
-                    ui.strong("Latest");
-                    ui.weak("Show the current part");
-                });
-                if latest.clicked() {
-                    clicked = Some(None);
-                }
+            });
+        });
             });
         });
         if let Some(step) = clicked {
@@ -3382,6 +3434,7 @@ fn part_color(kind: PartKind, index: usize) -> [f32; 3] {
 fn paint_dot(ui: &mut egui::Ui, color: egui::Color32, hint: &str) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.0, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("Status: {hint}")));
     response.on_hover_text(hint);
 }
 

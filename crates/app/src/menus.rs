@@ -135,6 +135,9 @@ impl App {
         if pressed(egui::Key::Comma) {
             self.settings_open = true;
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+            self.help_open = true;
+        }
         // A focused text box has its own undo, so leave Ctrl+Z to it.
         if !ctx.egui_wants_keyboard_input() {
             let shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
@@ -159,6 +162,9 @@ impl App {
                 .ui(ui, |ui| self.view_menu(ui));
             if ui.button("Settings").clicked() {
                 self.settings_open = true;
+            }
+            if ui.button("Help").on_hover_text("Controls and shortcuts (F1)").clicked() {
+                self.help_open = true;
             }
         });
     }
@@ -416,6 +422,67 @@ impl App {
         }
     }
 
+    /// What the mouse and keyboard do, since little of it can be found by looking.
+    pub(crate) fn help_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.help_open;
+        egui::Window::new("Controls and shortcuts")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let sections: [(&str, &[(&str, &str)]); 4] = [
+                    (
+                        "Moving round the model",
+                        &[
+                            ("Orbit", "Middle drag, or left drag"),
+                            ("Pan", "Shift + drag, or right drag"),
+                            ("Zoom", "Scroll, or Ctrl + drag"),
+                            ("Zoom to fit", "F, or double click"),
+                            ("No perspective", "O, or numpad 5"),
+                            ("Front, right, top", "Numpad 1, 3, 7 (Ctrl for the other side)"),
+                        ],
+                    ),
+                    (
+                        "Pointing at the model",
+                        &[
+                            ("Add a face, edge or corner to your message", "Alt + click"),
+                            ("Menu for the part under the pointer", "Right click"),
+                            ("Measure, edges, section, hide the selected part", "M, E, S, H"),
+                        ],
+                    ),
+                    (
+                        "Chat",
+                        &[
+                            ("Name a part", "Type @ and a few letters, then Enter or Tab"),
+                            ("Send, or a new line", "Enter, or Shift + Enter"),
+                        ],
+                    ),
+                    (
+                        "Everywhere",
+                        &[
+                            ("Undo, redo", "Ctrl + Z, Ctrl + Y"),
+                            ("New project, open, settings", "Ctrl + N, Ctrl + O, Ctrl + ,"),
+                            ("Close the dialog on top", "Esc"),
+                            ("This window", "F1"),
+                        ],
+                    ),
+                ];
+                for (title, rows) in sections {
+                    ui.strong(title);
+                    egui::Grid::new(title).num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
+                        for (what, keys) in rows {
+                            ui.label(*what);
+                            ui.label(*keys);
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        self.help_open = open;
+    }
+
     pub(crate) fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
         egui::Window::new("Settings")
@@ -486,7 +553,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("Create").clicked() || enter {
+                    if ui.button("Create project").clicked() || enter {
                         match check_project_name(&dialog.name) {
                             Ok(()) => create = Some(dialog.location.join(dialog.name.trim())),
                             Err(e) => dialog.error = Some(e),

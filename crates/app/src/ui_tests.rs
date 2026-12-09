@@ -192,7 +192,7 @@ fn new_project_creates_and_switches() {
     h.step();
     assert!(h.state().new_project.is_some(), "Ctrl+N didn't open the dialog");
     shot(&mut h, "new_project_dialog");
-    h.get_by_label("Create").click(); // empty name
+    h.get_by_label("Create project").click(); // empty name
     h.step();
     h.step();
     h.get_by_label("Give the project a name.");
@@ -200,7 +200,7 @@ fn new_project_creates_and_switches() {
     let name = format!("Test plate {}", std::process::id());
     h.state_mut().new_project.as_mut().unwrap().set_name(&name);
     h.step();
-    h.get_by_label("Create").click();
+    h.get_by_label("Create project").click();
     for _ in 0..6 {
         h.step();
     }
@@ -256,7 +256,7 @@ fn edges_and_toolbar_render() {
     let project = example_project("edges");
     let mut h = harness(&project);
     wait_until(&mut h, "the first build", built);
-    h.get_by_label("Fit");
+    h.get_by_label("Zoom to fit");
     h.get_by_label("Measure");
     h.get_by_label("Edges");
     assert!(h.state().state.viewport.edge_points("RodBracket", 0).is_some(), "no edges loaded");
@@ -1111,6 +1111,74 @@ fn a_failed_part_says_so_in_words() {
 }
 
 #[test]
+fn an_empty_project_says_where_to_start() {
+    let _one = one_at_a_time();
+    let project = example_project("not-empty");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let empty = sandbox_dirs().join("projects").join("empty-start");
+    let _ = std::fs::remove_dir_all(&empty);
+    intercraft_core::LoadedProject::create(&empty, "Empty").unwrap();
+    h.state_mut().open(empty);
+    h.run_steps(4);
+    assert!(h.query_by_label("Nothing here yet").is_some(), "the view says so");
+    assert!(h.query_by_label_contains("details show here once there is one").is_some() && h.query_by_label_contains("fills in as parts are made").is_some(), "and the panels don't ask for a selection");
+    shot(&mut h, "empty-project");
+    h.ctx.memory_mut(|m| m.surrender_focus(egui::Id::NULL));
+    click(&mut h, "Describe a part");
+    h.run_steps(3);
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "the cursor is in the chat box");
+}
+
+#[test]
+fn the_help_window_lists_the_controls() {
+    let _one = one_at_a_time();
+    let project = example_project("help");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    h.key_press(egui::Key::F1);
+    h.run_steps(3);
+    assert!(h.query_by_label("Alt + click").is_some() && h.query_by_label("Right click").is_some());
+    shot(&mut h, "help-window");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().help_open, "Esc closes it");
+    click(&mut h, "Help");
+    assert!(h.state().help_open, "so does the menu bar button open it");
+}
+
+#[test]
+fn the_latest_card_stays_in_view_and_the_key_status_sits_under_the_key() {
+    let _one = one_at_a_time();
+    let project = example_project("latest");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let view = h.state().state.viewport.camera().4.expect("drawn");
+    let latest = h.get_by_label("Latest").rect();
+    assert!(latest.right() <= view.right() + 4.0, "{latest:?} is cut off at {view:?}");
+
+    h.state_mut().settings_open = true;
+    h.run_steps(3);
+    let key = h.get_by_label("API key").rect();
+    let status = h.get_by_label_contains("Not set. Get one at").rect();
+    assert!(status.top() >= key.top(), "the status belongs under the key: {status:?} {key:?}");
+}
+
+#[test]
+fn the_default_view_uses_plain_words() {
+    let _one = one_at_a_time();
+    let project = example_project("plain");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    assert!(h.query_by_label("Ready").is_some() && h.query_by_label_contains("build123d").is_none(), "the bar says Ready, not the worker's version");
+    assert!(h.query_by_label("Build time").is_some(), "the advanced layout keeps the detail");
+    h.state_mut().set_experience(settings::Explain::Beginner, true);
+    h.run_steps(4);
+    assert!(h.query_by_label("Build time").is_none() && h.query_by_label("Faces / edges").is_none());
+    assert!(h.query_by_label_contains("effort").is_none(), "no effort setting for a beginner");
+}
+
+#[test]
 fn opening_a_folder_finds_its_project_or_offers_to_make_one() {
     let _one = one_at_a_time();
     let project = example_project("open-folder");
@@ -1289,7 +1357,7 @@ fn an_assembly_can_be_split_into_a_group_or_kept_whole() {
     // Kept whole, it's one part as before.
     h.state_mut().state.start_import(&kit);
     wait_until(&mut h, "the file to be read again", asking);
-    click(&mut h, "One part");
+    click(&mut h, "Import as one part");
     wait_until(&mut h, "the whole file to build", |app| built(app) && app.state.shown.contains_key("kit"));
     let app = h.state();
     let part = app.state.project.as_ref().unwrap().part("kit").unwrap();

@@ -218,6 +218,9 @@ pub struct ChatPanel {
     /// A sketch waiting to go with the next message: base64 PNG and its written summary.
     sketch: Option<(String, String)>,
     usage: Usage,
+    /// Every Usage event of this chat added up, for the real model runs.
+    #[cfg(test)]
+    usage_total: [u64; 4],
     /// Estimated dollars for the newest reply and for the whole conversation, and
     /// whether any price was known at all.
     reply_cost: f64,
@@ -232,6 +235,10 @@ pub struct ChatPanel {
     restore: Option<Value>,
     ctx: egui::Context,
 }
+
+/// A tool call as the model-run tests see it: reply number, name, input and result.
+#[cfg(test)]
+pub type TestCall = (usize, String, Value, Option<(bool, Value)>);
 
 impl ChatPanel {
     pub fn new(ctx: egui::Context, project_dir: PathBuf) -> Self {
@@ -269,6 +276,8 @@ impl ChatPanel {
             input: String::new(),
             sketch: None,
             usage: Usage::default(),
+            #[cfg(test)]
+            usage_total: [0; 4],
             reply_cost: 0.0,
             chat_cost: 0.0,
             cost_known: false,
@@ -636,6 +645,113 @@ part = Box(60, 40, 5)
         self.settings.provider = provider;
     }
 
+    /// Tokens summed over the chat: input, cache read, cache write, output.
+    #[cfg(test)]
+    pub fn usage_total_for_test(&self) -> [u64; 4] {
+        self.usage_total
+    }
+
+    /// The dollars the chat has cost so far, as the panel counts them.
+    #[cfg(test)]
+    pub fn chat_cost_for_test(&self) -> f64 {
+        self.chat_cost
+    }
+
+    /// Every tool call of the chat in order: reply number, name, input, and the result if it finished.
+    #[cfg(test)]
+    pub fn tool_calls_for_test(&self) -> Vec<TestCall> {
+        let mut out = Vec::new();
+        let mut reply = 0;
+        for message in &self.messages {
+            if let Message::Assistant { items, .. } = message {
+                reply += 1;
+                for item in items {
+                    if let Item::Tool(call) = item {
+                        out.push((reply, call.name.clone(), call.input.clone(), call.result.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The model's own words, joined, for the report.
+    #[cfg(test)]
+    pub fn reply_text_for_test(&self) -> String {
+        let mut out = String::new();
+        for message in &self.messages {
+            if let Message::Assistant { items, .. } = message {
+                for item in items {
+                    if let Item::Text(text) = item {
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The model names the replies came from, for the report.
+    #[cfg(test)]
+    pub fn models_for_test(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for message in &self.messages {
+            if let Message::Assistant { model, .. } = message {
+                if !model.is_empty() && !out.contains(model) {
+                    out.push(model.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Errors shown in the chat, for the report.
+    #[cfg(test)]
+    pub fn errors_for_test(&self) -> Vec<String> {
+        self.messages
+            .iter()
+            .filter_map(|m| if let Message::Error(e) = m { Some(e.clone()) } else { None })
+            .collect()
+    }
+
+    /// Answer every open question on the newest reply with its first option (or a
+    /// plain sentence when it has none) and send the answers, as a person clicking
+    /// would. Returns how many questions it answered.
+    #[cfg(test)]
+    pub fn answer_questions_for_test(&mut self) -> usize {
+        if self.busy {
+            return 0;
+        }
+        let Some(Message::Assistant { items, .. }) =
+            self.messages.iter_mut().rev().find(|m| matches!(m, Message::Assistant { .. }))
+        else {
+            return 0;
+        };
+        let mut answered = 0;
+        for item in items {
+            if let Item::Tool(call) = item {
+                if is_question(call) && call.answer.is_none() && call.result.is_some() {
+                    let first = call.input["options"][0]["label"].as_str().unwrap_or("Whatever you think is best");
+                    call.answer = Some(first.to_owned());
+                    answered += 1;
+                }
+            }
+        }
+        if answered > 0 {
+            if let Some(reply) = self.answers_ready() {
+                self.send_text(reply, None);
+            }
+        }
+        answered
+    }
+
+    /// Stop the running reply, as the Stop button does.
+    #[cfg(test)]
+    pub fn stop_for_test(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
     /// Feed an event to the panel as if a reply had produced it, for tests.
     #[cfg(test)]
     pub fn inject(&mut self, event: ChatEvent) {
@@ -935,6 +1051,13 @@ part = Box(60, 40, 5)
             return None;
         }
         if let ChatEvent::Usage(usage) = event {
+            #[cfg(test)]
+            {
+                self.usage_total[0] += usage.input_tokens;
+                self.usage_total[1] += usage.cache_read_tokens;
+                self.usage_total[2] += usage.cache_write_tokens;
+                self.usage_total[3] += usage.output_tokens;
+            }
             self.usage = usage;
             return None;
         }

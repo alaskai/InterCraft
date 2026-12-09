@@ -107,6 +107,7 @@ New projects go in `Documents\InterCraft Projects` unless you pick another folde
 | Look from the front, right or top | Numpad 1, 3 or 7 (Ctrl for the back, left or bottom) |
 | Point the chat at a face, edge or corner | Alt + click (hold Alt to see what it will pick) |
 | Close the dialog on top | Esc (a pin note being written is kept) |
+| This list | The Help menu, or F1 |
 | Menu for the part under the pointer | Right click (without dragging): select, ask about this, add a pin, measure from here, hide, show only this. On empty space: fit, orthographic, show all |
 | Fit to view | Double click, or F |
 | Measure | M, or the Measure button (Esc clears) |

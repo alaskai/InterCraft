@@ -3,7 +3,7 @@
 > [!info] Scope
 > No screen was named, so this covers the main window, its dialogs and the pop-ups over the 3D view. The evidence is the headless test pictures from 2 December and the source code. The app was not run by hand, and the Brief and Sketch tabs were not reviewed in depth.
 >
-> Fifteen findings were fixed afterwards in pull requests #47, #48 and #49. The Status column and the notes after each acceptance criterion record this. Everything else describes the app as it was before those fixes.
+> Most findings were fixed afterwards in pull requests #47 to #49 and a follow-up. The Status column and the notes after each acceptance criterion record this. Everything else describes the app as it was before those fixes.
 
 ## First look as a newcomer
 
@@ -23,22 +23,22 @@ No critical findings.
 | F6 | Medium | Mapping, H1, `status.error` | Status bar | It is the main feedback place, far from the action. Errors look like successes and the next message overwrites them. "Added … to the chat message" appears bottom left while the effect is on the right | Show errors at the object, in the error colour, until closed. Put an Undo button next to delete messages | Fixed (#48), except the "Added to the chat message" line, which stays in the status bar |
 | F7 | Medium | `field.disabled`, H9 | Undo all, Rest on the floor, New chat | Greyed out with no visible reason. The "Wait for the reply" tip on Undo all never shows because it is set for enabled buttons only | Use `on_disabled_hover_text` and, for Undo all, a line of text | Fixed (#47, #48) |
 | F8 | Medium | `form.submitFailed`, H9 | Chat errors | A red line with no way forward | Add Try again, which resends the message | Fixed (#48) |
-| F9 | Medium | `status.tag`, WCAG 1.4.1 | Part list status dot | Built, failed and rebuilding differ by colour, with words only on hover | Write "failed" or "rebuilding" in the detail line | Partly (#49). Failed and rebuilding are in words. Built is still the dot alone |
+| F9 | Medium | `status.tag`, WCAG 1.4.1 | Part list status dot | Built, failed and rebuilding differ by colour, with words only on hover | Write "failed" or "rebuilding" in the detail line | Partly (#49, plus a screen-reader label on the dot). "Built" is still the dot alone on screen |
 | F10 | Medium | WCAG 1.4.3 | Hints, placeholders, detail lines | Grey text measures about 2.3 to 3.0:1 in both themes (estimated from screenshots). AA needs 4.5:1 | Raise `weak_text_color` once in each theme | Fixed for the theme colours (#49). Fixed colours over the 3D view were not checked |
-| F11 | Medium | `page.empty`, H1, H2 | Empty project | The view is blank, Inspector and Timeline both say "Select a part to see its steps" when there are none, and the list says "Ask the LLM" | One sentence and a "Describe a part" button in the view | Open |
+| F11 | Medium | `page.empty`, H1, H2 | Empty project | The view is blank, Inspector and Timeline both say "Select a part to see its steps" when there are none, and the list says "Ask the LLM" | One sentence and a "Describe a part" button in the view | Fixed. The view says where to start with a "Describe a part" button, and the panels no longer ask for a selection |
 | F12 | Medium | `dialog.busy` | Import STEP | Closing while parts are being separated abandons it without a word and leaves the files behind (from the code, not tried) | Ask first, then clean up and say so | Fixed differently (#48). The window can't be closed while separating, because the worker can't stop halfway |
 | F13 | Medium | WCAG 2.1.2, `dialog.open` | Rename and Move window | The name field takes focus back whenever it loses it, so Tab probably cannot reach the buttons (from the code, not tried) | Focus once, when the window opens | Fixed (#49) |
 | F14 | Medium | H3, `dialog.close` | All dialogs and the pin editor | No dialog closes on Escape, and the pin note box does not take focus | Escape closes and returns focus. Focus the first field | Partly (#49). Escape closes dialogs and the pin box takes focus. Focus does not return to the opening button |
-| F15 | Medium | H10, H7, signifier | Whole app | No help or shortcut list. Alt + click, the right-click menu, Shift and Ctrl drag are only in the README | A Help menu with controls, and a one-time hint over the view | Open |
+| F15 | Medium | H10, H7, signifier | Whole app | No help or shortcut list. Alt + click, the right-click menu, Shift and Ctrl drag are only in the README | A Help menu with controls, and a one-time hint over the view | Fixed. A Help menu (F1) lists the controls |
 | F16 | Medium | `action.undo`, mapping | Pins | Delete is immediate with no undo. Pins on the far side show through the model. There is no pin list and no keyboard way in | Offer Undo, fade hidden pins, list pins in the Parts panel | Fixed (#48) |
-| F17 | Low | Conceptual model | Right-click "Ask about this" | It only adds a reference to the message | Rename to "Add to chat message" | Open |
-| F18 | Low | H4, stutter | Toolbar | "Fit" (zoom) sits near "Fit check" (clashes) | "Zoom to fit" and "Clash check" | Open |
-| F19 | Low | H2, H8 | Default view | "Geometry worker ready (build123d 0.13.0)", "effort high", "RodBracket/040_fillet.py", "Valid solid", "Build time", "Ortho" | Hide in the Simple layout or use plain words | Open |
-| F20 | Low | H8 | First chat help | Three setup routes and MCP terms at once | Show one route with a button, fold the rest | Open |
-| F21 | Low | `tab.overflow` | Timeline | The "Latest" card is cut off at 1400 px with no sign that it scrolls | Pin "Latest" outside the scroll area | Open |
+| F17 | Low | Conceptual model | Right-click "Ask about this" | It only adds a reference to the message | Rename to "Add to chat message" | Fixed. Now "Add to chat message" |
+| F18 | Low | H4, stutter | Toolbar | "Fit" (zoom) sits near "Fit check" (clashes) | "Zoom to fit" and "Clash check" | Partly. "Fit" is now "Zoom to fit". "Fit check" keeps the name the tool has |
+| F19 | Low | H2, H8 | Default view | "Geometry worker ready (build123d 0.13.0)", "effort high", "RodBracket/040_fillet.py", "Valid solid", "Build time", "Ortho" | Hide in the Simple layout or use plain words | Partly. The status bar says "Ready", and the Simple layout and Beginner level hide the counts, timings and effort. The advanced layout still shows them |
+| F20 | Low | H8 | First chat help | Three setup routes and MCP terms at once | Show one route with a button, fold the rest | Fixed. One route and a button, the rest folded under "Other ways to connect" |
+| F21 | Low | `tab.overflow` | Timeline | The "Latest" card is cut off at 1400 px with no sign that it scrolls | Pin "Latest" outside the scroll area | Fixed. "Latest" stays at the right edge |
 | F22 | Low | Visible label | Chat box | The only label is a placeholder that vanishes | Keep a short label or hint under the box | Fixed (#49). A hint line above the box |
-| F23 | Low | `action.primary` | New project, Import | "Create" and "One part" | "Create project", "Import as one part" | Open |
-| F24 | Low | Proximity | Settings | The key status line sits between Effort and the API key label | Put it under the key field | Open |
+| F23 | Low | `action.primary` | New project, Import | "Create" and "One part" | "Create project", "Import as one part" | Fixed. "Create project" and "Import as one part" |
+| F24 | Low | Proximity | Settings | The key status line sits between Effort and the API key label | Put it under the key field | Fixed |
 
 ## What already works well
 
@@ -103,14 +103,14 @@ No critical findings.
 8. If a reply fails, my message is kept and Try again resends it (F8). *Met.*
 9. A screen reader announces each part's status in words, and a failed part says "failed" on screen (F9). *Partly: "built" is not in words.*
 10. In both themes all normal text measures at least 4.5:1 (F10). *Partly checked: the theme colours are tested, fixed colours over the view are not.*
-11. Given a project with no parts, then the view offers "Describe a part" and nothing asks me to select a part (F11). *Open.*
+11. Given a project with no parts, then the view offers "Describe a part" and nothing asks me to select a part (F11). *Met.*
 12. Given parts are being separated, when I close the window, then I am asked, and cancelling removes the half-written files (F12). *Changed: the window can't be closed during that step.*
 13. With the keyboard alone, I can rename a part and reach every button. Escape closes any dialog and returns focus (F13, F14). *Partly: focus does not return.*
-14. Given a new user, when they open Help, then the camera controls, Alt + click, the right-click menu and shortcuts are listed (F15). *Open.*
+14. Given a new user, when they open Help, then the camera controls, Alt + click, the right-click menu and shortcuts are listed (F15). *Met.*
 15. Given a pin on the far side, when I view from the front, then it is faded or hidden. Deleting a pin offers Undo (F16). *Met.*
 
 ## Next step
 
-Still open: F11, F15, F17 to F21, F23 and F24, and the unfinished parts of F9, F10 and F14.
+Still open: the unfinished parts of F9, F10, F14, F18 and F19.
 
 A step-by-step walkthrough of the core task (describe a part, review the change, keep or undo it) would test F1, F2 and F15 from a newcomer's side.

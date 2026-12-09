@@ -102,7 +102,7 @@ impl Import {
                         if split.clicked() {
                             choice = Some(Choice::Split);
                         }
-                        if ui.button("One part").on_hover_text("Keep the whole file as a single part").clicked() {
+                        if ui.button("Import as one part").on_hover_text("Keep the whole file as a single part").clicked() {
                             choice = Some(Choice::Whole);
                         }
                     }

@@ -763,7 +763,11 @@ part = Box(60, 40, 5)
                     .iter()
                     .find(|(id, _)| *id == self.settings.model)
                     .map_or(self.settings.model.as_str(), |(_, name)| name);
-                format!("{model} · effort {}", self.settings.effort)
+                if self.settings.explain == Explain::Beginner {
+                    model.to_owned()
+                } else {
+                    format!("{model} · effort {}", self.settings.effort)
+                }
             }
             Provider::ClaudeCode => match self.settings.claude_code_model.as_str() {
                 "" => "Claude Code · default model".to_owned(),
@@ -806,6 +810,11 @@ part = Box(60, 40, 5)
     pub fn mention_note(&self) -> Option<String> {
         let known: Vec<_> = self.mentionables.iter().chain(&self.references).cloned().collect();
         crate::mention::note(&self.input, &known)
+    }
+
+    /// Put the cursor in the message box.
+    pub fn focus_input(&mut self) {
+        self.focus_end = true;
     }
 
     /// Whether the input has an @ in it, so the app should supply what can be mentioned.
@@ -1085,6 +1094,7 @@ part = Box(60, 40, 5)
         // A suggested next step the user clicked.
         let mut next = None;
         let mut again = false;
+        let mut open_settings = false;
         let explain = self.settings.explain;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1092,7 +1102,7 @@ part = Box(60, 40, 5)
             .show(ui, |ui| {
                 if self.messages.is_empty() {
                     if self.settings.provider == Provider::Anthropic && !self.ready() {
-                        subscription_help(ui);
+                        open_settings |= subscription_help(ui);
                     } else if self.settings.provider == Provider::OpenAi && !self.ready() {
                         ui.weak("Open Settings and set the server address and a model. Local servers (Ollama, LM Studio) need no API key.");
                     } else {
@@ -1127,6 +1137,9 @@ part = Box(60, 40, 5)
         }
         if again {
             self.try_again();
+        }
+        if open_settings {
+            self.wants_settings = true;
         }
     }
 
@@ -1250,11 +1263,6 @@ part = Box(60, 40, 5)
 
                     ui.label("API key");
                     ui.vertical(|ui| {
-                        ui.weak(match self.key_source {
-                            KeySource::Keyring => "Saved in the system credential store.",
-                            KeySource::Environment => "Read from ANTHROPIC_API_KEY.",
-                            KeySource::Missing => "Not set. Get one at console.anthropic.com.",
-                        });
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.key_input)
@@ -1278,6 +1286,11 @@ part = Box(60, 40, 5)
                                 }
                                 changed = true;
                             }
+                        });
+                        ui.weak(match self.key_source {
+                            KeySource::Keyring => "Saved in the system credential store.",
+                            KeySource::Environment => "Read from ANTHROPIC_API_KEY.",
+                            KeySource::Missing => "Not set. Get one at console.anthropic.com.",
                         });
                     });
                     ui.end_row();
@@ -1444,7 +1457,8 @@ fn claude_code_model_name(alias: &str) -> &'static str {
 }
 
 /// Shown when there's no API key: subscription users can drive InterCraft from Claude Code.
-fn subscription_help(ui: &mut egui::Ui) {
+fn subscription_help(ui: &mut egui::Ui) -> bool {
+    let mut open_settings = false;
     // Registers the server for every folder.
     let (program, args) = mcp_server();
     let command = format!("claude mcp add --scope user intercraft -- {}", quoted(&program, &args));
@@ -1461,20 +1475,21 @@ fn subscription_help(ui: &mut egui::Ui) {
                 "Open Settings and set \"Use\" to Claude Code. It runs your own Claude Code ",
                 "in the background with your sign-in, and you chat here as normal."
             ));
+            open_settings = ui.button("Open Settings").clicked();
             ui.add_space(4.0);
-            ui.label("Or work from a Claude Code terminal instead:");
-            ui.label("1. Copy this command and run it once in a terminal. It registers InterCraft with Claude Code.");
-            if ui.button("Copy command").on_hover_text(&command).clicked() {
-                ui.ctx().copy_text(command.clone());
-            }
-            ui.label("2. Run claude in any folder and check /mcp shows intercraft.");
-            ui.label("3. Ask for a part, for example \"make a 60 x 40 x 5 mm plate with four M4 holes\".");
-            ui.add_space(4.0);
-            ui.weak(concat!(
-                "Other agent apps that support MCP (Codex CLI, Gemini CLI, Cursor) work the same way. ",
-                "Or add an API key in Settings to chat here."
-            ));
+            ui.label("Then ask for a part, for example \"make a 60 x 40 x 5 mm plate with four M4 holes\".");
+            ui.collapsing("Other ways to connect", |ui| {
+                ui.label("From a Claude Code terminal: copy this command, run it once, then run claude in any folder and check /mcp shows intercraft.");
+                if ui.button("Copy command").on_hover_text(&command).clicked() {
+                    ui.ctx().copy_text(command.clone());
+                }
+                ui.weak(concat!(
+                    "Other agent apps that support MCP (Codex CLI, Gemini CLI, Cursor) work the same way. ",
+                    "Or add an API key in Settings to chat here."
+                ));
+            });
         });
+    open_settings
 }
 
 /// Returns true when the user answered a question this frame.

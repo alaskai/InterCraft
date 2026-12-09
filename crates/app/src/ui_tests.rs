@@ -2553,3 +2553,183 @@ fn switching_project_leaves_nothing_of_the_old_one() {
     assert!(app.viewport.visible_bounds().is_none(), "no old meshes");
     shot(&mut h, "switched_project");
 }
+
+// Real model runs (docs/test-plan.md section 18). These use the real Claude Code and so
+// the user's plan: they only run when asked for by name, one scenario at a time.
+//
+//   $env:INTERCRAFT_MODEL_RUN = "M-01"
+//   cargo test -p intercraft real_model_run -- --ignored --nocapture
+//
+// The report is printed and saved to %TEMP%/intercraft-ui/model-run-<id>.md.
+mod model_run {
+    use super::*;
+    use intercraft_core::{JointKind, LoadedProject, BRIEF_TEMPLATE};
+    use serde_json::Value;
+
+    struct Scenario {
+        id: &'static str,
+        prompt: &'static str,
+        beginner: bool,
+    }
+
+    const SCENARIOS: [Scenario; 2] = [
+        Scenario { id: "M-01", prompt: "a wall hook for a 20 mm broom handle", beginner: true },
+        Scenario { id: "M-02", prompt: "a box with a hinged lid that opens 110°", beginner: false },
+    ];
+
+    struct Check {
+        name: &'static str,
+        pass: bool,
+        note: String,
+    }
+
+    fn check(name: &'static str, pass: bool, note: impl Into<String>) -> Check {
+        Check { name, pass, note: note.into() }
+    }
+
+    fn short(value: &Value) -> String {
+        let text = value.to_string();
+        if text.chars().count() > 160 {
+            format!("{}...", text.chars().take(160).collect::<String>())
+        } else {
+            text
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn real_model_run() {
+        let _one = one_at_a_time();
+        let id = std::env::var("INTERCRAFT_MODEL_RUN").expect("set INTERCRAFT_MODEL_RUN to M-01 or M-02");
+        let scenario = SCENARIOS.iter().find(|s| s.id == id).expect("unknown scenario");
+
+        let root = sandbox_dirs();
+        // The real Claude Code this time, a fresh project, and the settings a new user would pick.
+        std::env::remove_var("INTERCRAFT_CLAUDE_BIN");
+        let (explain, layout) = if scenario.beginner { ("beginner", "simple") } else { ("standard", "advanced") };
+        std::fs::write(
+            root.join("config/settings.json"),
+            format!(r#"{{"onboarded": true, "provider": "claude_code", "explain": "{explain}", "layout": "{layout}"}}"#),
+        )
+        .unwrap();
+        let dir = root.join("projects").join(format!("Model run {}", scenario.id));
+        let _ = std::fs::remove_dir_all(&dir);
+        LoadedProject::create(&dir, &format!("Model run {}", scenario.id)).unwrap();
+
+        let mut h = harness(&dir);
+        wait_until(&mut h, "the project to open", |app| app.state.project.is_some());
+        wait_until(&mut h, "Claude Code to be found", |app| app.state.chat.can_ask());
+
+        let started = Instant::now();
+        assert!(h.state_mut().state.chat.ask(scenario.prompt), "the prompt was not sent");
+
+        let limit = Duration::from_secs(25 * 60);
+        let mut rounds = 0;
+        let mut timed_out = false;
+        loop {
+            h.step();
+            std::thread::sleep(Duration::from_millis(40));
+            if started.elapsed() > limit {
+                h.state_mut().state.chat.stop_for_test();
+                timed_out = true;
+                break;
+            }
+            if h.state().state.chat.busy() {
+                continue;
+            }
+            // Idle: answer any questions (as a person clicking the first option would), or stop.
+            for _ in 0..20 {
+                h.step();
+            }
+            if h.state().state.chat.busy() {
+                continue;
+            }
+            if rounds < 5 && h.state_mut().state.chat.answer_questions_for_test() > 0 {
+                rounds += 1;
+                continue;
+            }
+            break;
+        }
+        // Let the last files load and the last build finish.
+        for _ in 0..60 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        wait_until(&mut h, "the last build", |app| app.state.building.is_empty());
+        shot(&mut h, &format!("model-run-{}", scenario.id));
+        let elapsed = started.elapsed();
+
+        let chat = &h.state().state.chat;
+        let calls = chat.tool_calls_for_test();
+        let loaded = LoadedProject::load(&dir).unwrap();
+        let features: Vec<_> = loaded.project.parts.iter().flat_map(|p| p.features.iter().map(move |f| (&p.name, f))).collect();
+        let used = |name: &str| calls.iter().filter(|c| c.1 == name && !matches!(c.3, Some((false, _)))).count();
+        let order = |name: &str| calls.iter().rposition(|c| c.1 == name && !matches!(c.3, Some((false, _))));
+        let last_edit = calls
+            .iter()
+            .rposition(|c| matches!(c.1.as_str(), "add_feature" | "edit_feature" | "set_param" | "add_joint" | "edit_joint" | "add_part"));
+        let first_reply_questions = calls.iter().filter(|c| c.0 == 1 && c.1 == "ask_user").count();
+        let all_built = !loaded.project.parts.is_empty()
+            && loaded.project.parts.iter().all(|part| h.state().state.latest_report(part).is_some_and(|r| r.valid && r.volume > 0.0));
+
+        let mut checks = vec![check("It finished (no timeout, no error)", !timed_out && chat.errors_for_test().is_empty(), format!("errors: {:?}", chat.errors_for_test()))];
+        if scenario.id == "M-01" {
+            let without_why: Vec<_> = features.iter().filter(|(_, f)| f.why.trim().is_empty()).map(|(p, f)| format!("{p}/{}", f.label)).collect();
+            checks.push(check("Asked its questions together (2 or more in its first reply)", first_reply_questions >= 2, format!("{first_reply_questions} question(s) in the first reply, {} in all", used("ask_user"))));
+            checks.push(check("Wrote the brief", loaded.brief.trim() != BRIEF_TEMPLATE.trim() && used("update_brief") > 0, format!("{} update_brief call(s)", used("update_brief"))));
+            checks.push(check("Every step has a why", !features.is_empty() && without_why.is_empty(), format!("{} step(s); missing: {without_why:?}", features.len())));
+            checks.push(check("Used fastener_info for screw holes", used("fastener_info") > 0, format!("{} call(s)", used("fastener_info"))));
+            checks.push(check("Ran print_check", used("print_check") > 0, format!("{} call(s)", used("print_check"))));
+            let looked_last = order("view_model").zip(last_edit).is_some_and(|(v, e)| v > e);
+            checks.push(check("Looked with view_model after its last change", looked_last, format!("{} view_model call(s)", used("view_model"))));
+        } else {
+            let hinge = loaded.project.joints.iter().find(|j| j.kind == JointKind::Hinge);
+            checks.push(check("Added a hinge joint", hinge.is_some(), format!("{:?}", loaded.project.joints.iter().map(|j| (&j.name, j.min, j.max)).collect::<Vec<_>>())));
+            checks.push(check("Hinge opens about 110 degrees", hinge.is_some_and(|j| (j.max.abs() - 110.0).abs() <= 1.0 || (j.min.abs() - 110.0).abs() <= 1.0), hinge.map_or("no hinge".into(), |j| format!("range {} to {}", j.min, j.max))));
+            let last_motion = calls.iter().rev().find(|c| c.1 == "check_motion").and_then(|c| c.3.clone());
+            let clear = last_motion.as_ref().is_some_and(|(ok, out)| *ok && out["clear"] == true);
+            checks.push(check("Ran check_motion and the last run is clear", used("check_motion") > 0 && clear, last_motion.map_or("never ran".into(), |(_, out)| short(&out))));
+            let text = chat.reply_text_for_test().to_lowercase();
+            checks.push(check("Explained the clearance it used", text.contains("clearance") || text.contains("gap"), "looked for 'clearance' or 'gap' in its replies"));
+        }
+        checks.push(check("Every part builds and is valid", all_built, format!("{} part(s)", loaded.project.parts.len())));
+
+        let [input, cache_read, cache_write, output] = chat.usage_total_for_test();
+        let mut report = format!("# Model run {} ({})\n\nPrompt: \"{}\"\n\n", scenario.id, if scenario.beginner { "Beginner" } else { "Standard" }, scenario.prompt);
+        report += &format!(
+            "- Time: {}m {:02}s{}\n- Question rounds answered: {rounds}\n- Models: {:?}\n- Tokens (summed Usage events): input {input}, cache read {cache_read}, cache write {cache_write}, output {output}\n- Cost counted by the panel: ${:.2} (subscription, not billed)\n- Parts: {}, steps: {}, joints: {}\n\n",
+            elapsed.as_secs() / 60,
+            elapsed.as_secs() % 60,
+            if timed_out { " (stopped at the time limit)" } else { "" },
+            chat.models_for_test(),
+            chat.chat_cost_for_test(),
+            loaded.project.parts.len(),
+            features.len(),
+            loaded.project.joints.len(),
+        );
+        report += "| Result | Check | Note |\n|---|---|---|\n";
+        for c in &checks {
+            report += &format!("| {} | {} | {} |\n", if c.pass { "pass" } else { "FAIL" }, c.name, c.note.replace('|', "/"));
+        }
+        report += "\n## Tool calls\n\n| Reply | Tool | Result | Input |\n|---|---|---|---|\n";
+        for (reply, name, input, result) in &calls {
+            let state = match result {
+                Some((true, _)) => "ok",
+                Some((false, _)) => "error",
+                None => "no result",
+            };
+            report += &format!("| {reply} | {name} | {state} | {} |\n", short(input).replace('|', "/"));
+        }
+        report += "\n## Steps\n\n";
+        for (part, f) in &features {
+            report += &format!("- {part} / {}: {}\n", f.label, if f.why.is_empty() { "(no why)" } else { f.why.as_str() });
+        }
+        report += &format!("\n## Brief\n\n{}\n", loaded.brief);
+        report += &format!("\n## What it said\n\n{}\n", chat.reply_text_for_test());
+
+        let out = std::env::temp_dir().join("intercraft-ui");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(format!("model-run-{}.md", scenario.id)), &report).unwrap();
+        eprintln!("{report}");
+    }
+}

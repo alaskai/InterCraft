@@ -6,7 +6,7 @@ mod joints;
 pub mod pins;
 
 pub use history::{HistoryEntry, HistoryInfo};
-pub use joints::{Joint, JointEdit, JointKind, Pose, MAX_JOINTS};
+pub use joints::{Follow, Joint, JointEdit, JointKind, Pose, MAX_JOINTS};
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -226,6 +226,8 @@ impl LoadedProject {
         let mut project: Project =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
 
+        // A hand edit may have moved one joint of a linked pair and not the other.
+        project.settle_joints();
         check_project(&project)?;
         for feature in project.parts.iter_mut().flat_map(|p| p.features.iter_mut()) {
             let path = dir.join(&feature.file);
@@ -663,6 +665,7 @@ impl LoadedProject {
         }
         // A joint can't outlive either of its parts. Undo brings them back together.
         self.project.joints.retain(|j| j.base != name && j.part != name);
+        self.project.drop_dead_links();
         Ok(())
     }
 
@@ -674,23 +677,30 @@ impl LoadedProject {
         let mut joint = joint;
         joint.name = joint.name.trim().to_owned();
         joint.why = joint.why.trim().to_owned();
+        let before = self.project.joints.clone();
         self.project.joints.push(joint);
-        self.check_joints_or_undo(|p| {
-            p.joints.pop();
-        })
+        self.project.settle_joints();
+        self.check_joints_or_undo(before)
     }
 
-    /// Change a joint, for example to move it to a new position (`at`).
+    /// Change a joint, for example to move it to a new position (`at`). Joints linked
+    /// to it move too, and the change is refused if any of them would pass its end.
     pub fn edit_joint(&mut self, name: &str, edit: JointEdit) -> Result<()> {
         let index = self.joint_index(name)?;
-        let before = self.project.joints[index].clone();
+        let before = self.project.joints.clone();
+        let at = edit.at;
         edit.apply(&mut self.project.joints[index]);
-        self.check_joints_or_undo(|p| p.joints[index] = before)
+        match at {
+            Some(at) => self.project.move_joint(name, at),
+            None => self.project.settle_joints(),
+        }
+        self.check_joints_or_undo(before)
     }
 
     pub fn delete_joint(&mut self, name: &str) -> Result<()> {
         let index = self.joint_index(name)?;
         self.project.joints.remove(index);
+        self.project.drop_dead_links();
         Ok(())
     }
 
@@ -703,10 +713,10 @@ impl LoadedProject {
     }
 
     /// Checks the joints after a change, and puts things back if they don't hold up.
-    fn check_joints_or_undo(&mut self, undo: impl FnOnce(&mut Project)) -> Result<()> {
+    fn check_joints_or_undo(&mut self, before: Vec<Joint>) -> Result<()> {
         let result = joints::check_joints(&self.project);
         if result.is_err() {
-            undo(&mut self.project);
+            self.project.joints = before;
         }
         result
     }
@@ -1133,6 +1143,8 @@ mod tests {
             max: 110.0,
             at: 0.0,
             why: "Lets the lid swing open.".into(),
+            continuous: false,
+            follows: None,
         }
     }
 
@@ -1184,6 +1196,121 @@ mod tests {
         assert!(close(joint.axis, [0.0, 1.0, 0.0]), "{:?}", joint.axis);
         assert_eq!(p.part("Base").unwrap().position, [0.0; 3], "parts outside the group stay put");
         std::fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    /// A 9:1 gearbox: the motor shaft drives a middle shaft, which drives the output.
+    fn gearbox(name: &str) -> LoadedProject {
+        let mut p = temp_project(name);
+        for part in ["Case", "Motor", "Middle", "Output"] {
+            p.add_part(part).unwrap();
+        }
+        let shaft = |name: &str, part: &str| Joint { continuous: true, min: 0.0, max: 360.0, ..hinge(name, "Case", part) };
+        let third = |of: &str| Some(Follow { joint: of.into(), ratio: -1.0 / 3.0, offset: 0.0 });
+        p.add_joint(shaft("Motor shaft", "Motor")).unwrap();
+        p.add_joint(Joint { follows: third("Motor shaft"), ..shaft("Middle shaft", "Middle") }).unwrap();
+        p.add_joint(Joint { follows: third("middle SHAFT"), ..shaft("Output shaft", "Output") }).unwrap();
+        p.save().unwrap();
+        p
+    }
+
+    fn at(p: &LoadedProject) -> Vec<f64> {
+        p.project.joints.iter().map(|j| j.at).collect()
+    }
+
+    fn move_to(p: &mut LoadedProject, joint: &str, at: f64) -> Result<()> {
+        p.edit_joint(joint, JointEdit { at: Some(at), ..Default::default() })
+    }
+
+    #[test]
+    fn a_gear_train_turns_together() {
+        let mut p = gearbox("gear-train");
+        // Nine turns of the motor turn the output once, the same way round.
+        move_to(&mut p, "Motor shaft", 3240.0).unwrap();
+        assert_eq!(at(&p), [3240.0, -1080.0, 360.0]);
+        p.save().unwrap();
+        assert_eq!(p.history().undo_label(), Some("Move 'Motor shaft' to 3240°"), "one move, not three");
+        // Turning the output by hand turns the motor.
+        move_to(&mut p, "output shaft", 10.0).unwrap();
+        assert_eq!(at(&p), [90.0, -30.0, 10.0]);
+        p.save().unwrap();
+        assert_eq!(at(&LoadedProject::load(&p.dir).unwrap()), [90.0, -30.0, 10.0]);
+        p.undo().unwrap();
+        assert_eq!(at(&p), [3240.0, -1080.0, 360.0]);
+        assert_eq!(p.project.moved_by("Middle shaft"), ["Middle", "Motor", "Output"]);
+        assert_eq!(p.project.travel("Motor shaft"), None, "nothing stops it");
+        assert_eq!(p.project.span("Motor shaft"), (3240.0, 3600.0), "the turn it is in");
+
+        // Without the middle shaft the output is no longer driven, and stays put.
+        p.delete_joint("Middle shaft").unwrap();
+        assert_eq!((p.project.joints[1].follows.as_ref(), p.project.joints[1].at), (None, 360.0));
+        p.save().unwrap();
+        assert_eq!(p.history().undo_label(), Some("Delete joint 'Middle shaft'"));
+        std::fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn a_linked_joint_stops_the_rest_at_its_end() {
+        // A lead screw with a 2 mm pitch, and a nut with 30 mm of travel.
+        let mut p = temp_project("lead-screw");
+        for part in ["Frame", "Screw", "Nut"] {
+            p.add_part(part).unwrap();
+        }
+        p.add_joint(Joint { continuous: true, ..hinge("Screw", "Frame", "Screw") }).unwrap();
+        let link = Follow { joint: "Screw".into(), ratio: 2.0 / 360.0, offset: 5.0 };
+        let nut = Joint { kind: JointKind::Slider, min: 0.0, max: 30.0, follows: Some(link), ..hinge("Nut", "Frame", "Nut") };
+        p.add_joint(nut).unwrap();
+        assert_eq!(at(&p), [0.0, 5.0], "it starts at the offset");
+        assert_eq!(p.project.travel("Screw"), Some((-900.0, 4500.0)));
+        assert_eq!(p.project.travel("Nut"), Some((0.0, 30.0)));
+        move_to(&mut p, "Nut", 30.0).unwrap();
+        assert_eq!(at(&p), [4500.0, 30.0]);
+        let error = move_to(&mut p, "Screw", 4860.0).unwrap_err().to_string();
+        assert!(error.contains("'Nut' is at 32, outside its range"), "{error}");
+        assert_eq!(at(&p), [4500.0, 30.0], "a refused move moves nothing");
+        std::fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn links_that_make_no_sense_are_refused() {
+        let mut p = gearbox("bad-links");
+        let before = p.project.joints.clone();
+        let mut link = |on: &str, to: &str, ratio: f64| {
+            let follows = Some(Some(Follow { joint: to.into(), ratio, offset: 0.0 }));
+            p.edit_joint(on, JointEdit { follows, ..Default::default() })
+        };
+        assert!(link("Motor shaft", "Output shaft", 9.0).unwrap_err().to_string().contains("loop"));
+        assert!(link("Motor shaft", "Motor shaft", 1.0).unwrap_err().to_string().contains("loop"));
+        assert!(link("Output shaft", "Nothing", 1.0).unwrap_err().to_string().contains("doesn't exist"));
+        for ratio in [0.0, f64::NAN, f64::INFINITY, 1e9] {
+            assert!(link("Output shaft", "Motor shaft", ratio).is_err(), "{ratio}");
+        }
+        let slider = JointEdit { kind: Some(JointKind::Slider), ..Default::default() };
+        assert!(p.edit_joint("Output shaft", slider).is_err(), "a slider can't turn freely");
+        assert_eq!(p.project.joints, before);
+        // Taking a link away leaves the joint free to move alone.
+        p.edit_joint("Output shaft", JointEdit { follows: Some(None), ..Default::default() }).unwrap();
+        move_to(&mut p, "Output shaft", 45.0).unwrap();
+        assert_eq!(at(&p), [0.0, 0.0, 45.0]);
+        std::fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn a_hand_edited_train_is_put_back_in_step() {
+        let p = gearbox("hand-edited-train");
+        let manifest = p.dir.join("project.json");
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+        json["joints"][0]["at"] = 90.0.into();
+        std::fs::write(&manifest, json.to_string()).unwrap();
+        assert_eq!(at(&LoadedProject::load(&p.dir).unwrap()), [90.0, -30.0, 10.0]);
+        std::fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn plain_joints_are_saved_as_before() {
+        let text = serde_json::to_string(&hinge("Lid hinge", "Box", "Lid")).unwrap();
+        assert!(!text.contains("continuous") && !text.contains("follows"), "{text}");
+        let old: Joint = serde_json::from_str(&text).unwrap();
+        assert_eq!((old.continuous, old.follows), (false, None));
     }
 
     #[test]

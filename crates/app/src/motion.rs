@@ -46,7 +46,8 @@ impl Motion {
         }
         let (name, started) = self.playing.as_ref()?;
         let joint = project.joint(name)?;
-        Some((name.clone(), sweep(joint.min, joint.max, started.elapsed())))
+        let (min, max) = project.span(&joint.name);
+        Some((name.clone(), sweep(min, max, started.elapsed())))
     }
 
     pub fn animating(&self) -> bool {
@@ -102,6 +103,11 @@ impl Motion {
             ui.weak("No joints yet. Ask the model to add a hinge or a slider between two parts.");
             return None;
         }
+        // Linked joints move with the one being dragged or played.
+        let mut posed = project.clone();
+        if let Some((name, value)) = self.preview(project) {
+            posed.move_joint(&name, value);
+        }
         for joint in &project.joints {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -124,14 +130,18 @@ impl Motion {
                 }
             });
 
-            let shown = self.preview(project).filter(|(name, _)| *name == joint.name).map_or(joint.at, |(_, v)| v);
+            let shown = posed.joint(&joint.name).map_or(joint.at, |j| j.at);
+            // A shaft that turns freely gets the turn it is in now. The one being moved
+            // keeps the turn it started in, or its slider would jump on at the end.
+            let moving = self.preview(project).is_some_and(|(name, _)| name == joint.name);
+            let (min, max) = if moving { project.span(&joint.name) } else { posed.span(&joint.name) };
             let mut value = shown;
             let suffix = match joint.kind {
                 JointKind::Hinge => "°",
                 JointKind::Slider => " mm",
             };
             let slider = ui.add(
-                egui::Slider::new(&mut value, joint.min..=joint.max)
+                egui::Slider::new(&mut value, min..=max)
                     .suffix(suffix)
                     .max_decimals(1)
                     .clamping(egui::SliderClamping::Always),

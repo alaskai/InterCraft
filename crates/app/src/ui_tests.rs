@@ -2228,6 +2228,8 @@ fn a_part_on_a_joint_is_shown_where_the_joint_puts_it() {
             max: 90.0,
             at: 90.0,
             why: "Swings the arm round.".into(),
+            continuous: false,
+            follows: None,
         })
         .unwrap();
     loaded.save().unwrap();
@@ -2241,6 +2243,65 @@ fn a_part_on_a_joint_is_shown_where_the_joint_puts_it() {
     h.step();
     h.get_by_label("Moves on Arm pivot: hinge, 0 to 90°, now 90°");
     assert_eq!(h.state().state.outside_caption.shown().unwrap().0, "Add joint 'Arm pivot'");
+}
+
+#[test]
+fn dragging_one_shaft_turns_the_one_linked_to_it() {
+    let _one = one_at_a_time();
+    let project = example_project("linked");
+    let mut h = harness(&project);
+    wait_until(&mut h, "the first build", built);
+    let mut loaded = intercraft_core::LoadedProject::load(&project).unwrap();
+    for (name, y) in [("Small", 60.0), ("Big", 120.0)] {
+        loaded.duplicate_part("RodBracket", Some(name)).unwrap();
+        loaded.set_placement(name, [0.0, y, 0.0], [0.0; 3]).unwrap();
+        loaded
+            .add_joint(intercraft_core::Joint {
+                name: format!("{name} shaft"),
+                kind: intercraft_core::JointKind::Hinge,
+                base: "RodBracket".into(),
+                part: name.into(),
+                origin: [0.0, y, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                min: 0.0,
+                max: 360.0,
+                at: 0.0,
+                why: String::new(),
+                continuous: true,
+                follows: (name == "Big").then(|| intercraft_core::Follow { joint: "Small shaft".into(), ratio: -0.25, offset: 0.0 }),
+            })
+            .unwrap();
+    }
+    loaded.save().unwrap();
+    wait_until(&mut h, "the copies", |app| built(app) && app.state.shown.contains_key("Big"));
+    click(&mut h, "Motion");
+
+    // Drag the small shaft past the end of its slider and hold it there a while.
+    let rail = h.get_all_by_role(egui::accesskit::Role::Slider).next().unwrap().rect();
+    let press = |h: &mut Harness<'static, App>, pos: egui::Pos2, pressed: bool| {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    };
+    let start = rail.left_center() + egui::vec2(4.0, 0.0);
+    h.event(egui::Event::PointerMoved(start));
+    h.step();
+    press(&mut h, start, true);
+    let end = rail.right_center() + egui::vec2(30.0, 0.0);
+    for i in 0..6 {
+        h.event(egui::Event::PointerMoved(end + egui::vec2(i as f32, 0.0)));
+        h.step();
+    }
+    let shown: Vec<f64> = h.state().state.shown_project().unwrap().joints.iter().map(|j| j.at).collect();
+    assert_eq!(shown, [360.0, -90.0], "one turn, not wound on at the end, and the big shaft follows");
+    // Turned a quarter, the big one is 40 deep instead of 30: it reaches 20 past its centre.
+    let (_, hi) = h.state().state.viewport.visible_bounds().unwrap();
+    assert!((hi[1] - 140.0).abs() < 0.01, "{hi:?}");
+    shot(&mut h, "motion_linked");
+    press(&mut h, end, false);
+    h.step();
+    let saved = intercraft_core::LoadedProject::load(&project).unwrap().project;
+    assert_eq!(saved.joints.iter().map(|j| j.at).collect::<Vec<_>>(), [360.0, -90.0]);
+    assert_eq!(h.state().state.history.undo_label(), Some("Move 'Small shaft' to 360°"));
 }
 
 #[test]
@@ -2263,6 +2324,8 @@ fn joints_move_in_the_motion_panel() {
             max: 90.0,
             at: 0.0,
             why: String::new(),
+            continuous: false,
+            follows: None,
         })
         .unwrap();
     loaded.save().unwrap();
@@ -2436,6 +2499,8 @@ fn hinged_copy(name: &str, size: egui::Vec2) -> (Harness<'static, App>, PathBuf)
         max: 90.0,
         at: 0.0,
         why: String::new(),
+        continuous: false,
+        follows: None,
     };
     loaded.add_joint(joint).unwrap();
     loaded.save().unwrap();

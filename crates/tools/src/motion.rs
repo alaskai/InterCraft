@@ -8,10 +8,24 @@ use serde_json::{json, Value};
 pub const DEFAULT_STEPS: usize = 19;
 pub const MAX_STEPS: usize = 61;
 
+/// What a check sweeps: as far as the joint and those linked to it can go, or one turn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Range {
+    pub min: f64,
+    pub max: f64,
+    /// Other joints move with this one.
+    pub linked: bool,
+}
+
+pub fn range_of(project: &Project, joint: &str) -> Range {
+    let (min, max) = project.span(joint);
+    Range { min, max, linked: project.train(joint).len() > 1 }
+}
+
 /// Evenly spaced values from one end of the range to the other.
-pub fn sweep_values(joint: &Joint, steps: usize) -> Vec<f64> {
+pub fn sweep_values(range: Range, steps: usize) -> Vec<f64> {
     let steps = steps.clamp(2, MAX_STEPS);
-    (0..steps).map(|i| joint.min + (joint.max - joint.min) * i as f64 / (steps - 1) as f64).collect()
+    (0..steps).map(|i| range.min + (range.max - range.min) * i as f64 / (steps - 1) as f64).collect()
 }
 
 /// What the worker needs: each built part's mesh key, and for the parts the joint
@@ -30,9 +44,7 @@ pub fn sweep_parts(project: &Project, joint: &str, values: &[f64], built: &[(Str
             .iter()
             .map(|v| {
                 let mut posed = project.clone();
-                if let Some(j) = posed.joints.iter_mut().find(|j| j.name.eq_ignore_ascii_case(joint)) {
-                    j.at = *v;
-                }
+                posed.move_joint(joint, *v);
                 mesh_pose.inverse().then(&posed.shown_pose(part)).to_placement()
             })
             .collect();
@@ -42,7 +54,7 @@ pub fn sweep_parts(project: &Project, joint: &str, values: &[f64], built: &[(Str
 }
 
 /// The worker's findings in a form a person (or a model) can act on.
-pub fn summarise(joint: &Joint, data: &Value) -> Value {
+pub fn summarise(joint: &Joint, range: Range, data: &Value) -> Value {
     let unit = joint.kind.unit();
     let plain = |v: f64| {
         let r = (v * 10.0).round() / 10.0;
@@ -50,7 +62,7 @@ pub fn summarise(joint: &Joint, data: &Value) -> Value {
     };
     let num = |v: f64| format!("{}{unit}", plain(v));
     let steps = data["steps"].as_array().cloned().unwrap_or_default();
-    let every = if steps.len() > 1 { (joint.max - joint.min) / (steps.len() - 1) as f64 } else { 0.0 };
+    let every = if steps.len() > 1 { (range.max - range.min) / (steps.len() - 1) as f64 } else { 0.0 };
 
     // Runs of neighbouring values that clash, each with who hits whom and the worst overlap.
     let mut ranges: Vec<Value> = Vec::new();
@@ -123,7 +135,7 @@ pub fn summarise(joint: &Joint, data: &Value) -> Value {
         .collect();
 
     let mut summary = if ranges.is_empty() {
-        let mut text = format!("{} moves freely from {} to {}.", joint.name, num(joint.min), num(joint.max));
+        let mut text = format!("{} moves freely from {} to {}.", joint.name, num(range.min), num(range.max));
         if let Some((at, a, b, clearance)) = &closest {
             text += &format!(" Closest gap {} mm, between {a} and {b} at {}.", plain_mm(*clearance), num(*at));
         }
@@ -147,6 +159,9 @@ pub fn summarise(joint: &Joint, data: &Value) -> Value {
     };
     if !touch_text.is_empty() {
         summary += &format!(" {}.", touch_text.join("; "));
+    }
+    if range.linked {
+        summary += " Parts that move together weren't checked against each other.";
     }
     let mut result = json!({
         "joint": joint.summary(),
@@ -183,6 +198,29 @@ mod tests {
     use super::*;
     use intercraft_core::JointKind;
 
+    const RANGE: Range = Range { min: 0.0, max: 120.0, linked: false };
+
+    #[test]
+    fn a_linked_joint_carries_the_rest_through_the_sweep() {
+        let part = |name: &str| serde_json::from_value::<intercraft_core::Part>(json!({ "name": name, "features": [] })).unwrap();
+        let shaft = |name: &str, part: &str| Joint { name: name.into(), part: part.into(), continuous: true, ..joint() };
+        let follows = Some(intercraft_core::Follow { joint: "Pinion".into(), ratio: -0.5, offset: 0.0 });
+        let project = Project {
+            name: "Gears".into(),
+            units: "mm".into(),
+            parts: ["Box", "Small", "Big"].map(part).to_vec(),
+            joints: vec![shaft("Pinion", "Small"), Joint { follows, ..shaft("Wheel", "Big") }],
+        };
+        let range = range_of(&project, "Pinion");
+        assert_eq!(range, Range { min: 0.0, max: 360.0, linked: true });
+        let built: Vec<_> = ["Box", "Small", "Big"].iter().map(|n| (n.to_string(), n.to_string(), Pose::IDENTITY)).collect();
+        let parts = sweep_parts(&project, "Pinion", &[0.0, 90.0], &built);
+        assert!(parts[0].get("moves").is_none(), "the box stays put");
+        assert_eq!((&parts[1]["moves"][1][3], &parts[2]["moves"][1][3]), (&json!(90.0), &json!(-45.0)));
+        let result = summarise(&project.joints[0], range, &json!({ "steps": [] }));
+        assert!(result["summary"].as_str().unwrap().ends_with("weren't checked against each other."));
+    }
+
     fn joint() -> Joint {
         Joint {
             name: "Lid hinge".into(),
@@ -195,12 +233,14 @@ mod tests {
             max: 120.0,
             at: 0.0,
             why: String::new(),
+            continuous: false,
+            follows: None,
         }
     }
 
     #[test]
     fn values_cover_the_range_evenly() {
-        assert_eq!(sweep_values(&joint(), 5), [0.0, 30.0, 60.0, 90.0, 120.0]);
+        assert_eq!(sweep_values(RANGE, 5), [0.0, 30.0, 60.0, 90.0, 120.0]);
     }
 
     #[test]
@@ -208,13 +248,13 @@ mod tests {
         let gap = |at: f64, clearance: f64| json!({ "at": at, "clashes": [], "gaps": [{ "a": "Lid", "b": "Box", "clearance": clearance }] });
         let hit = |at: f64, v: f64| json!({ "at": at, "clashes": [{ "a": "Lid", "b": "Wall", "overlap_volume": v }], "gaps": [] });
         let data = json!({ "steps": [gap(0.0, 0.5), gap(30.0, 2.0), hit(60.0, 10.0), hit(90.0, 80.0), gap(120.0, 1.0)] });
-        let result = summarise(&joint(), &data);
+        let result = summarise(&joint(), RANGE, &data);
         assert_eq!(result["clear"], false);
         assert_eq!(result["summary"], "Lid hinge: Lid and Wall clash from 60° to 90° (up to 80 mm³ overlap at 90°).");
         assert_eq!(result["closest"]["at"], 0.0);
         assert_eq!(result["note"], "Checked every 30°. A clash narrower than that can slip between checks.");
 
-        let free = summarise(&joint(), &json!({ "steps": [gap(0.0, 0.5), gap(120.0, 0.25)] }));
+        let free = summarise(&joint(), RANGE, &json!({ "steps": [gap(0.0, 0.5), gap(120.0, 0.25)] }));
         assert_eq!(free["summary"], "Lid hinge moves freely from 0° to 120°. Closest gap 0.25 mm, between Lid and Box at 120°.");
     }
 
@@ -227,7 +267,7 @@ mod tests {
                 { "a": "Lid", "b": "Pin", "clearance": 0.15 },
             ] })
         };
-        let result = summarise(&joint(), &json!({ "steps": [step(0.0, 0.0), step(60.0, 3.0), step(120.0, 0.4)] }));
+        let result = summarise(&joint(), RANGE, &json!({ "steps": [step(0.0, 0.0), step(60.0, 3.0), step(120.0, 0.4)] }));
         assert_eq!(
             result["summary"],
             "Lid hinge moves freely from 0° to 120°. Closest gap 0.15 mm, between Lid and Pin at 0°. Lid touches Box at 0°."

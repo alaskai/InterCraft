@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use intercraft_core::{FeatureEdit, Joint, JointEdit, JointKind, LoadedProject, NewFeature, Params, Part, Project};
+use intercraft_core::{FeatureEdit, Follow, Joint, JointEdit, JointKind, LoadedProject, NewFeature, Params, Part, Project};
 use intercraft_geo::{ExportFormat, FeatureInput, FeatureResult, PythonWorker, RebuildRequest};
 use serde_json::{json, Value};
 
@@ -65,6 +65,7 @@ Joints and motion:
 - A moving part's placement is where it sits with its joint at 0, usually closed or at the start of its travel. Place it there first, then add the joint.
 - `at` is where a joint is now. Build reports, measure, check_fit and view_model all show the parts at `at`. To check that a lid clears the box when open, edit_joint it to the open angle, run check_fit, then set it back.
 - Joints can chain: a part moved by one joint can be the base of another, and moves everything hanging from it.
+- Gears, belts, racks and lead screws: give each shaft its own joint (`continuous` for one that turns round and round), then link the driven one with `follows`. Its value is ratio x the other joint's value + offset. Meshing gears on parallel axes turn opposite ways: ratio = -(teeth on the driving gear / teeth on this one). A belt keeps the direction. A slider on a screw moves pitch / 360 mm per degree.
 - Moving parts need clearance: about 0.3 mm or more around a printed hinge pin, and a gap where a part swings past another. Say which in the joint's why.
 - After adding or changing a joint, or a part that moves, run check_motion. It sweeps the whole range and says where anything clashes. Fix a clash (more clearance, a smaller range, a chamfer on the swinging edge) and check again before calling a mechanism done.
 
@@ -313,6 +314,16 @@ pub fn definitions() -> Value {
     let code = json!({
         "type": "string",
         "description": "build123d snippet that reads and reassigns `part`. Parameters are in `p`.",
+    });
+    let follows = json!({
+        "type": ["object", "null"],
+        "description": "Set when another joint drives this one (gears, belts, lead screws): value = ratio x that joint's value + offset. Null removes the link.",
+        "properties": {
+            "joint": { "type": "string", "description": "The joint that drives this one." },
+            "ratio": { "type": "number", "description": "Degrees or mm of this joint per degree or mm of the other. Negative reverses it." },
+            "offset": { "type": "number", "description": "This joint's value when the other is at 0. Default 0." },
+        },
+        "required": ["joint", "ratio"],
     });
 
     json!([
@@ -641,13 +652,15 @@ pub fn definitions() -> Value {
                     "max": { "type": "number", "description": "Upper end of the range." },
                     "at": { "type": "number", "description": "Where to set it now. Default 0, or the nearest end of the range." },
                     "why": { "type": "string", "description": "One plain sentence on what the motion is for." },
+                    "continuous": { "type": "boolean", "description": "A hinge that turns round and round, like a shaft or a wheel. Leave out min and max." },
+                    "follows": follows,
                 },
-                "required": ["name", "kind", "base", "part", "origin", "axis", "min", "max"],
+                "required": ["name", "kind", "base", "part", "origin", "axis"],
             },
         },
         {
             "name": "edit_joint",
-            "description": "Change a joint. Most often used to move it: set `at` to open a hinge or slide a slider, then check_fit or view_model to see that pose. Pass only the fields to change.",
+            "description": "Change a joint. Most often used to move it: set `at` to open a hinge or slide a slider, then check_fit or view_model to see that pose. Joints linked to it move too. Pass only the fields to change.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -661,6 +674,8 @@ pub fn definitions() -> Value {
                     "min": { "type": "number" },
                     "max": { "type": "number" },
                     "why": { "type": "string" },
+                    "continuous": { "type": "boolean" },
+                    "follows": follows,
                 },
                 "required": ["name"],
             },
@@ -1203,7 +1218,8 @@ impl ToolHost {
                 Ok(data)
             }
             "add_joint" => {
-                let (min, max) = (number(args, "min")?, number(args, "max")?);
+                let continuous = optional_bool(args, "continuous")?.unwrap_or(false);
+                let (min, max) = if continuous { (0.0, 360.0) } else { (number(args, "min")?, number(args, "max")?) };
                 let at = match optional_number(args, "at")? {
                     Some(at) => at,
                     // 0 when the range allows it, otherwise its nearest end.
@@ -1221,6 +1237,8 @@ impl ToolHost {
                     max,
                     at,
                     why: optional_text(args, "why").unwrap_or_default().to_owned(),
+                    continuous,
+                    follows: link(args)?.flatten(),
                 };
                 let name = joint.name.clone();
                 project.add_joint(joint)?;
@@ -1239,6 +1257,8 @@ impl ToolHost {
                     max: optional_number(args, "max")?,
                     at: optional_number(args, "at")?,
                     why: optional_text(args, "why").map(str::to_owned),
+                    continuous: optional_bool(args, "continuous")?,
+                    follows: link(args)?,
                 };
                 project.edit_joint(name, edit)?;
                 project.save()?;
@@ -1262,10 +1282,11 @@ impl ToolHost {
                     let key = self.built_key(&project, part, None, true)?;
                     built.push((part.name.clone(), key, project.project.shown_pose(part)));
                 }
-                let values = motion::sweep_values(&joint, steps);
+                let range = motion::range_of(&project.project, &joint.name);
+                let values = motion::sweep_values(range, steps);
                 let parts = motion::sweep_parts(&project.project, &joint.name, &values, &built);
                 let data = self.with_worker(|w| w.sweep_blocking(&parts, &values))?;
-                Ok(motion::summarise(&joint, &data))
+                Ok(motion::summarise(&joint, range, &data))
             }
             "delete_joint" => {
                 let name = text(args, "name")?;
@@ -1699,6 +1720,26 @@ fn optional_number(args: &Value, key: &str) -> Result<Option<f64>> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_f64().map(Some).with_context(|| format!("'{key}' must be a number")),
+    }
+}
+
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).with_context(|| format!("'{key}' must be true or false")),
+    }
+}
+
+/// The link to the joint that drives this one. Some(None) means null was passed: unlink.
+fn link(args: &Value) -> Result<Option<Option<Follow>>> {
+    match args.get("follows") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => Ok(Some(Some(Follow {
+            joint: text(v, "joint").context("in 'follows'")?.trim().to_owned(),
+            ratio: number(v, "ratio").context("in 'follows'")?,
+            offset: optional_number(v, "offset")?.unwrap_or(0.0),
+        }))),
     }
 }
 

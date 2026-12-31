@@ -648,6 +648,47 @@ fn check_fit_finds_clashes_and_gaps() {
 }
 
 #[test]
+fn shafts_are_linked_through_the_tools() {
+    if !worker_available() {
+        return;
+    }
+    let _one = one_at_a_time();
+    let (mut host, dir) = project("linked-shafts");
+    for name in ["Case", "Small", "Big"] {
+        host.call("add_part", &json!({ "name": name })).unwrap();
+        add(&mut host, name, "Block", "part = Box(20, 10, 4)").unwrap();
+    }
+    host.call("place_part", &json!({ "part": "Small", "position": [0, 0, 20] })).unwrap();
+    host.call("place_part", &json!({ "part": "Big", "position": [0, 0, 40] })).unwrap();
+    let shaft = |name: &str, part: &str| {
+        json!({ "name": name, "kind": "hinge", "base": "Case", "part": part, "origin": [0, 0, 0], "axis": [0, 0, 1], "continuous": true })
+    };
+    host.call("add_joint", &shaft("Pinion", "Small")).unwrap();
+    let mut wheel = shaft("Wheel", "Big");
+    wheel["follows"] = json!({ "joint": "Pinion" });
+    let error = format!("{:#}", host.call("add_joint", &wheel).unwrap_err());
+    assert!(error.contains("follows") && error.contains("ratio"), "{error}");
+    wheel["follows"]["ratio"] = json!(-0.25);
+    let added = host.call("add_joint", &wheel).unwrap();
+    assert_eq!(added["summary"], "Wheel: hinge, turns freely, now 0°, follows Pinion x -0.25");
+
+    // One call turns both, and both are reported where they ended up.
+    let turned = host.call("edit_joint", &json!({ "name": "Pinion", "at": 360 })).unwrap();
+    let moved = turned["moved_parts"].as_array().unwrap();
+    assert_eq!(moved.len(), 2, "{turned}");
+    assert_eq!((&moved[1]["part"], &moved[1]["bbox_max"]), (&json!("Big"), &json!([5.0, 10.0, 42.0])), "{turned}");
+    let check = host.call("check_motion", &json!({ "joint": "Pinion", "steps": 5 })).unwrap();
+    assert_eq!(check["clear"], true, "{check}");
+    assert!(check["summary"].as_str().unwrap().contains("weren't checked against each other"), "{check}");
+
+    // Null takes the link away.
+    let free = host.call("edit_joint", &json!({ "name": "Wheel", "follows": null })).unwrap();
+    assert_eq!(free["summary"], "Wheel: hinge, turns freely, now -90°");
+    assert!(host.call("add_joint", &json!({ "name": "X", "kind": "hinge", "base": "Case", "part": "Small", "origin": [0, 0, 0], "axis": [0, 0, 1] })).is_err(), "a joint that isn't continuous needs a range");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn a_hinged_lid_opens_and_the_tools_see_it_open() {
     if !worker_available() {
         return;

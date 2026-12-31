@@ -13,6 +13,10 @@ pub const MAX_JOINTS: usize = 100;
 const MAX_JOINT_NAME_CHARS: usize = 60;
 /// Longest slider travel, in mm.
 const MAX_TRAVEL: f64 = 10_000.0;
+/// How far a joint that turns freely can be wound up, in degrees (10,000 turns).
+const MAX_WIND: f64 = 3_600_000.0;
+/// One joint moves at most this many times as far as the one it follows.
+const MAX_RATIO: f64 = 100_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +57,24 @@ pub struct Joint {
     /// What the joint is for, in one plain sentence.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
+    /// A hinge that turns round and round, like a shaft. `min` and `max` don't limit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continuous: bool,
+    /// Set when another joint drives this one, as with gears, belts and lead screws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<Follow>,
+}
+
+/// A link to the joint that drives this one: this value = ratio x that value + offset.
+/// `at` is kept in step with it, so everything that reads `at` needs no special case.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Follow {
+    pub joint: String,
+    /// Degrees or mm of this joint for each degree or mm of the other. Negative turns
+    /// the other way, as two meshing gears do.
+    pub ratio: f64,
+    #[serde(default)]
+    pub offset: f64,
 }
 
 /// Fields to change on a joint. None leaves a field as it is.
@@ -67,6 +89,9 @@ pub struct JointEdit {
     pub max: Option<f64>,
     pub at: Option<f64>,
     pub why: Option<String>,
+    pub continuous: Option<bool>,
+    /// Some(None) takes the link away and leaves the joint where it is.
+    pub follows: Option<Option<Follow>>,
 }
 
 impl Joint {
@@ -90,7 +115,12 @@ impl Joint {
             JointKind::Slider => "slider",
         };
         let u = self.kind.unit();
-        format!("{}: {kind}, {} to {}{u}, now {}{u}", self.name, tidy(self.min), tidy(self.max), tidy(self.at))
+        let range = if self.continuous { "turns freely".to_owned() } else { format!("{} to {}{u}", tidy(self.min), tidy(self.max)) };
+        let mut text = format!("{}: {kind}, {range}, now {}{u}", self.name, tidy(self.at));
+        if let Some(link) = &self.follows {
+            text += &format!(", follows {} x {}", link.joint, (link.ratio * 1e4).round() / 1e4);
+        }
+        text
     }
 }
 
@@ -214,10 +244,99 @@ impl Project {
         chain
     }
 
-    /// The parts a joint moves: its own part, and everything hanging from that.
-    pub fn moved_by(&self, joint: &str) -> Vec<String> {
+    /// The joint that drives `joint` in the end, and this joint's value as `ratio` times
+    /// that one's plus `offset`. A joint that follows nothing drives itself.
+    fn driver<'a>(&'a self, joint: &'a Joint) -> (&'a Joint, f64, f64) {
+        let (mut current, mut ratio, mut offset) = (joint, 1.0, 0.0);
+        // Validation rules out loops; the count is only a guard.
+        for _ in 0..self.joints.len() {
+            let Some(link) = &current.follows else { break };
+            let Some(next) = self.joint(&link.joint) else { break };
+            offset += ratio * link.offset;
+            ratio *= link.ratio;
+            current = next;
+        }
+        (current, ratio, offset)
+    }
+
+    /// Every joint that moves when `joint` does, itself first: the one that drives it
+    /// and all that follow the same one.
+    pub fn train(&self, joint: &str) -> Vec<&Joint> {
         let Some(joint) = self.joint(joint) else { return Vec::new() };
-        let mut moved = vec![joint.part.clone()];
+        let driver = self.driver(joint).0.name.as_str();
+        let others = self.joints.iter().filter(|j| j.name != joint.name && self.driver(j).0.name == driver);
+        std::iter::once(joint).chain(others).collect()
+    }
+
+    /// Put every following joint where the one driving it says.
+    pub(crate) fn settle_joints(&mut self) {
+        let values: Vec<f64> = self
+            .joints
+            .iter()
+            .map(|j| {
+                let (driver, ratio, offset) = self.driver(j);
+                if j.follows.is_some() { round9(ratio * driver.at + offset) } else { j.at }
+            })
+            .collect();
+        for (joint, at) in self.joints.iter_mut().zip(values) {
+            joint.at = at;
+        }
+    }
+
+    /// Set where a joint is, and move every joint linked to it. Moving one that follows
+    /// another turns the whole train, as turning a real gear would. Checks no ranges.
+    pub fn move_joint(&mut self, name: &str, at: f64) {
+        let Some(joint) = self.joint(name) else { return };
+        let (driver, ratio, offset) = self.driver(joint);
+        let value = if joint.follows.is_some() { round9((at - offset) / ratio) } else { at };
+        let driver = driver.name.clone();
+        if let Some(driver) = self.joints.iter_mut().find(|j| j.name == driver) {
+            driver.at = value;
+        }
+        self.settle_joints();
+    }
+
+    /// How far a joint can go before it, or any joint linked to it, reaches its end.
+    /// None when nothing stops it from turning.
+    pub fn travel(&self, name: &str) -> Option<(f64, f64)> {
+        let joint = self.joint(name)?;
+        let mut range: Option<(f64, f64)> = None;
+        for other in self.train(name).into_iter().filter(|j| !j.continuous) {
+            // In terms of the driver, which every joint in the train shares.
+            let (_, ratio, offset) = self.driver(other);
+            let (a, b) = ((other.min - offset) / ratio, (other.max - offset) / ratio);
+            let (lo, hi) = (a.min(b), a.max(b));
+            range = Some(range.map_or((lo, hi), |(l, h)| (l.max(lo), h.min(hi))));
+        }
+        let (lo, hi) = range?;
+        let (_, ratio, offset) = self.driver(joint);
+        let (a, b) = (round9(ratio * lo + offset), round9(ratio * hi + offset));
+        Some((a.min(b), a.max(b)))
+    }
+
+    /// The range to show or sweep: the joint's travel, or the turn it is in now when it
+    /// turns freely.
+    pub fn span(&self, name: &str) -> (f64, f64) {
+        self.travel(name).unwrap_or_else(|| {
+            let turn = self.joint(name).map_or(0.0, |j| (j.at / 360.0).floor() * 360.0);
+            (turn, turn + 360.0)
+        })
+    }
+
+    /// Forget links to joints that are gone. The joints that followed stay where they are.
+    pub(crate) fn drop_dead_links(&mut self) {
+        let names: HashSet<String> = self.joints.iter().map(|j| j.name.to_lowercase()).collect();
+        for joint in &mut self.joints {
+            if joint.follows.as_ref().is_some_and(|link| !names.contains(&link.joint.to_lowercase())) {
+                joint.follows = None;
+            }
+        }
+    }
+
+    /// The parts a joint moves: its own part, those of the joints linked to it, and
+    /// everything hanging from them.
+    pub fn moved_by(&self, joint: &str) -> Vec<String> {
+        let mut moved: Vec<String> = self.train(joint).iter().map(|j| j.part.clone()).collect();
         let mut i = 0;
         while i < moved.len() {
             for j in &self.joints {
@@ -257,6 +376,9 @@ pub(crate) fn check_joints(project: &Project) -> Result<()> {
             bail!("'{}' is already moved by joint '{other}'; a part can only have one joint that moves it", joint.part);
         }
     }
+    for joint in &project.joints {
+        check_link(project, joint)?;
+    }
     // Following each part to its base must end somewhere.
     for joint in &project.joints {
         let mut current = joint.base.as_str();
@@ -273,6 +395,30 @@ pub(crate) fn check_joints(project: &Project) -> Result<()> {
     Ok(())
 }
 
+/// A link must lead to a real joint, by a usable ratio, and never back to itself.
+fn check_link(project: &Project, joint: &Joint) -> Result<()> {
+    let Some(link) = &joint.follows else { return Ok(()) };
+    let size = link.ratio.abs();
+    if !link.ratio.is_finite() || !(1.0 / MAX_RATIO..=MAX_RATIO).contains(&size) {
+        bail!("joint '{}' needs a ratio other than 0, like -0.5 for a gear twice the size", joint.name);
+    }
+    if !link.offset.is_finite() || link.offset.abs() > MAX_WIND {
+        bail!("joint '{}' has a link offset that is too large", joint.name);
+    }
+    let mut next = Some(link);
+    for _ in 0..project.joints.len() {
+        let Some(link) = next else { return Ok(()) };
+        let Some(leader) = project.joint(&link.joint) else {
+            bail!("joint '{}' follows '{}', which doesn't exist", joint.name, link.joint);
+        };
+        next = leader.follows.as_ref();
+    }
+    if next.is_some() {
+        bail!("joint '{}' makes a loop: following its links never reaches a joint that drives them", joint.name);
+    }
+    Ok(())
+}
+
 fn check_joint(joint: &Joint) -> Result<()> {
     let name = joint.name.trim();
     if name.is_empty() || name.chars().count() > MAX_JOINT_NAME_CHARS || name.chars().any(char::is_control) {
@@ -284,6 +430,15 @@ fn check_joint(joint: &Joint) -> Result<()> {
     }
     if length(joint.axis) < 1e-9 {
         bail!("joint '{}' needs an axis that points somewhere, like [0, 0, 1]", joint.name);
+    }
+    if joint.continuous {
+        if joint.kind != JointKind::Hinge {
+            bail!("joint '{}' is a slider; only a hinge can turn freely", joint.name);
+        }
+        if joint.at.abs() > MAX_WIND {
+            bail!("joint '{}' is wound past {} turns", joint.name, tidy(MAX_WIND / 360.0));
+        }
+        return check_why(joint);
     }
     if joint.min > joint.max {
         bail!("joint '{}' has min {} above max {}", joint.name, joint.min, joint.max);
@@ -309,6 +464,10 @@ fn check_joint(joint: &Joint) -> Result<()> {
             tidy(joint.max)
         );
     }
+    check_why(joint)
+}
+
+fn check_why(joint: &Joint) -> Result<()> {
     if joint.why.chars().count() > MAX_WHY_CHARS {
         bail!("keep the joint's why to one or two sentences ({MAX_WHY_CHARS} characters at most)");
     }
@@ -316,6 +475,7 @@ fn check_joint(joint: &Joint) -> Result<()> {
 }
 
 impl JointEdit {
+    /// Everything but `at`, which may move other joints too (`Project::move_joint`).
     pub(crate) fn apply(self, joint: &mut Joint) {
         if let Some(v) = self.kind {
             joint.kind = v;
@@ -338,13 +498,22 @@ impl JointEdit {
         if let Some(v) = self.max {
             joint.max = v;
         }
-        if let Some(v) = self.at {
-            joint.at = v;
-        }
         if let Some(v) = self.why {
             joint.why = v.trim().to_owned();
         }
+        if let Some(v) = self.continuous {
+            joint.continuous = v;
+        }
+        if let Some(v) = self.follows {
+            joint.follows = v;
+        }
     }
+}
+
+/// Drops the dust a ratio like 1/3 leaves behind.
+fn round9(v: f64) -> f64 {
+    let r = (v * 1e9).round() / 1e9;
+    if r == 0.0 { 0.0 } else { r }
 }
 
 fn length(v: [f64; 3]) -> f64 {
@@ -425,6 +594,8 @@ mod tests {
             max: 110.0,
             at: 0.0,
             why: String::new(),
+            continuous: false,
+            follows: None,
         };
         let open = joint.motion(90.0);
         // A point on the axis stays put; one 5 mm towards -Y turns down under it.

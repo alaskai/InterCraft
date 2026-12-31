@@ -1392,9 +1392,7 @@ impl State {
             return Some(std::borrow::Cow::Borrowed(&loaded.project));
         };
         let mut project = loaded.project.clone();
-        if let Some(joint) = project.joints.iter_mut().find(|j| j.name == name) {
-            joint.at = value;
-        }
+        project.move_joint(&name, value);
         Some(std::borrow::Cow::Owned(project))
     }
 
@@ -1446,7 +1444,8 @@ impl State {
             self.motion.set_check(&name, motion::Check::Failed(error));
             return;
         }
-        let values = intercraft_tools::motion::sweep_values(&joint, intercraft_tools::motion::DEFAULT_STEPS);
+        let range = intercraft_tools::motion::range_of(&loaded.project, &joint.name);
+        let values = intercraft_tools::motion::sweep_values(range, intercraft_tools::motion::DEFAULT_STEPS);
         let parts = intercraft_tools::motion::sweep_parts(&loaded.project, &joint.name, &values, &built);
         let check = match self.worker.as_mut().map(|w| w.request_sweep(&parts, &values)) {
             Some(Ok(id)) => motion::Check::Sent(id),
@@ -1838,7 +1837,9 @@ impl State {
                     } else if let Some(name) = self.motion.checking(id) {
                         let joint = self.project.as_ref().and_then(|p| p.project.joint(&name).cloned());
                         if let Some(joint) = joint {
-                            let found = intercraft_tools::motion::summarise(&joint, &data);
+                            let range = self.project.as_ref().map(|p| intercraft_tools::motion::range_of(&p.project, &name));
+                            let Some(range) = range else { continue };
+                            let found = intercraft_tools::motion::summarise(&joint, range, &data);
                             let text = found["summary"].as_str().unwrap_or_default();
                             // The panel row already names the joint.
                             let text = text.strip_prefix(&format!("{name}: ")).unwrap_or(text).to_owned();

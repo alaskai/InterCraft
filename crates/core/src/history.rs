@@ -452,6 +452,12 @@ fn describe(before: &Content, after: &Content) -> String {
         match old.joints.iter().find(|j| j.name == joint.name) {
             None => changes.push(format!("Add joint '{}'", joint.name)),
             Some(was) if was == joint => {}
+            // It only moved because the joint it follows did, which is reported itself.
+            Some(was) if joint.follows.is_some() && crate::Joint { at: was.at, ..joint.clone() } == *was => {}
+            // It only lost its link because the joint it followed was deleted.
+            Some(was)
+                if crate::Joint { follows: was.follows.clone(), ..joint.clone() } == *was
+                    && was.follows.as_ref().is_some_and(|link| !new.joints.iter().any(|j| j.name.eq_ignore_ascii_case(&link.joint))) => {}
             // Only its position changed: say where it went.
             Some(was) if crate::Joint { at: was.at, ..joint.clone() } == *was => {
                 changes.push(format!("Move '{}' to {}{}", joint.name, crate::joints::tidy(joint.at), joint.kind.unit()))
